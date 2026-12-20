@@ -1,0 +1,6 @@
+{
+  "name": "PulseSMS Gateway",
+  "description": "Real-time IVASMS OTP & SMS management portal with live traffic monitoring, user REST API keys, HMAC webhooks, and admin controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

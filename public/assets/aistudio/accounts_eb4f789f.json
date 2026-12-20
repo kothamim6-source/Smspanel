@@ -1,0 +1,16 @@
+[
+  {
+    "id": "user_1",
+    "name": "Primary Account",
+    "email": "your_email@example.com",
+    "password": "your_password",
+    "fb_uid": "100012345678901",
+    "cookies": "",
+    "proxy": "",
+    "folder": "Main",
+    "status": "Unchecked",
+    "two_factor_secret": "JBSWY3DPEHPK3PXP",
+    "tags": ["Active", "PageAdmin"],
+    "pages": []
+  }
+]
