@@ -29,18 +29,37 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Clean & build dist, server.js, and dist.zip
+      - name: Clean & build dist, server.js, and cPanel dist.zip
         run: |
           rm -rf dist server.js dist.zip
           npm run build
           rm -rf dist/assets/aistudio
           npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.js
           node --check server.js
-          python3 -c "import os, zipfile
+          python3 -c "import json, os, zipfile
+          root_pkg = json.load(open('package.json', 'r', encoding='utf-8'))
+          prod_pkg = {
+              'name': '19-20-sms-panel',
+              'private': True,
+              'version': '1.0.0',
+              'type': 'module',
+              'main': 'server.js',
+              'scripts': {
+                  'start': 'NODE_ENV=production node server.js'
+              },
+              'engines': {
+                  'node': '>=20'
+              },
+              'dependencies': {
+                  'dotenv': root_pkg['dependencies']['dotenv'],
+                  'express': root_pkg['dependencies']['express'],
+              }
+          }
           with zipfile.ZipFile('dist.zip', 'w', zipfile.ZIP_DEFLATED) as z:
-              for f in ['server.js', 'package.json', '.env.example']:
-                  if os.path.exists(f):
-                      z.write(f, f)
+              z.write('server.js', 'server.js')
+              z.writestr('package.json', json.dumps(prod_pkg, indent=2) + '\n')
+              if os.path.exists('.env.example'):
+                  z.write('.env.example', '.env.example')
               for root, _, files in os.walk('dist'):
                   for name in sorted(files):
                       full = os.path.join(root, name)
@@ -53,9 +72,9 @@ jobs:
         with:
           name: 19-20-sms-panel-cpanel-dist
           path: |
+            dist.zip
             dist/
             server.js
-            package.json
             .env.example
           if-no-files-found: error
 

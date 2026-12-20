@@ -7,8 +7,9 @@ import net from "net";
 import path from "path";
 import express from "express";
 var PORT = Number(process.env.PORT) || 3e3;
+var APP_ROOT = typeof import.meta.dirname === "string" ? import.meta.dirname : process.cwd();
 var SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
-var DATA_DIR = path.resolve(process.cwd(), "data");
+var DATA_DIR = path.resolve(APP_ROOT, "data");
 var STORE_PATH = path.resolve(DATA_DIR, "store.json");
 var SESSION_TTL_MS = 24 * 60 * 60 * 1e3;
 var MAX_MESSAGES = 5e3;
@@ -4044,7 +4045,10 @@ app.post(
   }
 );
 async function startServer() {
-  if (process.env.NODE_ENV !== "production") {
+  const distDir = path.resolve(APP_ROOT, "dist");
+  const hasDist = fs.existsSync(path.resolve(distDir, "index.html"));
+  const useProdStatic = process.env.NODE_ENV === "production" || hasDist && !fs.existsSync(path.resolve(APP_ROOT, "vite.config.ts"));
+  if (!useProdStatic) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -4052,7 +4056,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), "dist");
     app.use(express.static(distDir));
     app.get("*", (_req, res) => {
       res.sendFile(path.resolve(distDir, "index.html"));
