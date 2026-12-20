@@ -1,9 +1,10 @@
-import "dotenv/config";
+import dotenv from "dotenv";
 import crypto from "crypto";
 import dns from "dns/promises";
 import fs from "fs";
 import net from "net";
 import path from "path";
+import { fileURLToPath } from "url";
 import express, { type Request, type Response, type NextFunction } from "express";
 
 // ---------------------------------------------------------------------------
@@ -292,9 +293,48 @@ declare global {
 // Security & Config Constants
 // ---------------------------------------------------------------------------
 
-const PORT = Number(process.env.PORT) || 3000;
-const APP_ROOT = typeof import.meta.dirname === "string" ? import.meta.dirname : process.cwd();
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+const APP_ROOT =
+  typeof import.meta.dirname === "string"
+    ? import.meta.dirname
+    : (() => {
+        try {
+          return path.dirname(fileURLToPath(import.meta.url));
+        } catch {
+          return process.cwd();
+        }
+      })();
+
+try {
+  dotenv.config({ path: path.resolve(APP_ROOT, ".env"), override: false });
+} catch {
+  // Missing or unreadable .env is non-fatal; environment variables or safe defaults are used.
+}
+
+const rawPort = (process.env.PORT ?? "").trim();
+const isNamedSocket =
+  rawPort.length > 0 &&
+  (rawPort.toLowerCase() === "passenger" ||
+    rawPort.includes("/") ||
+    rawPort.includes("\\"));
+const parsedPort = /^\d+$/.test(rawPort) ? Number.parseInt(rawPort, 10) : NaN;
+const HAS_EXPLICIT_PORT = isNamedSocket || (Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535);
+const PORT: number | string = isNamedSocket
+  ? rawPort
+  : Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+    ? parsedPort
+    : 3000;
+if (rawPort && !HAS_EXPLICIT_PORT) {
+  console.warn(`[config] Invalid PORT "${rawPort}", falling back to port 3000.`);
+}
+
+const envSessionSecret = (process.env.SESSION_SECRET || "").trim();
+const SESSION_SECRET = envSessionSecret || crypto.randomBytes(32).toString("hex");
+if (!envSessionSecret) {
+  console.warn(
+    "[config] SESSION_SECRET is not set. Using a temporary random secret (sessions will reset on server restart)."
+  );
+}
+
 const DATA_DIR = path.resolve(APP_ROOT, "data");
 const STORE_PATH = path.resolve(DATA_DIR, "store.json");
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -568,10 +608,16 @@ function roundMoney(value: number): number {
 }
 
 function loadStore(): StoreData {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  } catch (err) {
+    console.error(`[storage] Could not create data directory (${DATA_DIR}):`, err);
+    return defaultStore();
+  }
   const resolved = path.resolve(STORE_PATH);
   if (!resolved.startsWith(DATA_DIR + path.sep)) {
-    throw new Error("Invalid store path");
+    console.error("[storage] Invalid store path detected, using in-memory defaults.");
+    return defaultStore();
   }
   if (!fs.existsSync(resolved)) {
     return defaultStore();
@@ -617,7 +663,12 @@ let store: StoreData = loadStore();
 let saveScheduled = false;
 
 function persistStoreImmediate(): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  } catch (err) {
+    console.error(`[storage] Could not ensure data directory (${DATA_DIR}):`, err);
+    return;
+  }
   const resolved = path.resolve(STORE_PATH);
   const tmpPath = path.resolve(DATA_DIR, `store.${process.pid}.${Date.now()}.tmp`);
   if (!resolved.startsWith(DATA_DIR + path.sep) || !tmpPath.startsWith(DATA_DIR + path.sep)) {
@@ -626,7 +677,8 @@ function persistStoreImmediate(): void {
   try {
     fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), "utf8");
     fs.renameSync(tmpPath, resolved);
-  } catch {
+  } catch (err) {
+    console.error("[storage] Failed to persist store.json:", err);
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
     } catch {
@@ -4943,13 +4995,58 @@ app.post(
   }
 );
 
+// Lightweight health check endpoint for cPanel/proxy verification
+app.get("/api/health", (_req, res) => {
+  const indexHtml = path.resolve(APP_ROOT, "dist", "index.html");
+  res.json({
+    status: "ok",
+    frontendBuilt: fs.existsSync(indexHtml),
+    uptimeSeconds: Math.round(process.uptime()),
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Frontend Serving (Vite in dev, static dist in prod)
 // ---------------------------------------------------------------------------
 
+function bindServer(target: number | string, allowEphemeralFallback: boolean): void {
+  const onListening = () => {
+    const label =
+      typeof target === "string"
+        ? `socket/passenger (${target})`
+        : `http://0.0.0.0:${target}`;
+    console.log(`19-20 sms panel listening on ${label}`);
+  };
+
+  const server =
+    typeof target === "string"
+      ? app.listen(target, onListening)
+      : app.listen(target, "0.0.0.0", onListening);
+
+  server.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EADDRINUSE") {
+      if (typeof target === "number" && allowEphemeralFallback) {
+        console.warn(`[server] Port ${target} is in use; retrying on an available port...`);
+        bindServer(0, false);
+        return;
+      }
+      console.error(
+        `[server] Address/port ${target} is already in use. Set a free PORT environment variable or restart the app.`
+      );
+      return;
+    }
+    if (err.code === "EACCES") {
+      console.error(`[server] Permission denied binding to ${target}. Check PORT / socket permissions.`);
+      return;
+    }
+    console.error("[server] HTTP server error:", err);
+  });
+}
+
 async function startServer(): Promise<void> {
   const distDir = path.resolve(APP_ROOT, "dist");
-  const hasDist = fs.existsSync(path.resolve(distDir, "index.html"));
+  const indexHtmlPath = path.resolve(distDir, "index.html");
+  const hasDist = fs.existsSync(indexHtmlPath);
   const useProdStatic =
     process.env.NODE_ENV === "production" ||
     (hasDist && !fs.existsSync(path.resolve(APP_ROOT, "vite.config.ts")));
@@ -4962,18 +5059,58 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(distDir));
-    app.get("*", (_req, res) => {
-      res.sendFile(path.resolve(distDir, "index.html"));
+    if (!hasDist) {
+      console.warn(
+        `[frontend] Production build not found at ${indexHtmlPath}. Run "npm run build" and upload the dist/ folder.`
+      );
+    }
+
+    // Return clean JSON 404 for unknown API endpoints instead of SPA HTML
+    app.all("/api/*", (_req, res) => {
+      res.status(404).json({ error: "API route not found" });
+    });
+
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir, { index: "index.html" }));
+    }
+
+    // Avoid serving index.html with text/html MIME for missing static asset files
+    app.get("/assets/*", (_req, res) => {
+      res.status(404).send("Asset not found");
+    });
+
+    // SPA client-side routing fallback
+    app.get("*", (req, res) => {
+      if (fs.existsSync(indexHtmlPath)) {
+        res.sendFile(indexHtmlPath, (err) => {
+          if (err && !res.headersSent) {
+            console.error(`[frontend] Failed to serve ${indexHtmlPath} for ${req.path}:`, err);
+            res.status(500).send("Unable to load application frontend.");
+          }
+        });
+      } else {
+        res
+          .status(503)
+          .type("text/plain")
+          .send("Frontend build missing (dist/index.html not found). Run npm run build and upload dist/.");
+      }
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`19-20 sms panel listening on http://localhost:${PORT}`);
-  });
+  bindServer(PORT, !HAS_EXPLICIT_PORT);
 }
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[runtime] Unhandled promise rejection:", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("[runtime] Uncaught exception:", err);
+});
 
 startServer().catch((err) => {
   console.error("Failed to start server:", err);
   process.exit(1);
 });
+
+export default app;
