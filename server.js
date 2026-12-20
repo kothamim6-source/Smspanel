@@ -4128,6 +4128,9 @@ async function startServer() {
   const indexHtmlPath = path.resolve(distDir, "index.html");
   const hasDist = fs.existsSync(indexHtmlPath);
   const useProdStatic = process.env.NODE_ENV === "production" || hasDist && !fs.existsSync(path.resolve(APP_ROOT, "vite.config.ts"));
+  app.all("/api/*", (_req, res) => {
+    res.status(404).json({ error: "API route not found" });
+  });
   if (!useProdStatic) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
@@ -4141,9 +4144,6 @@ async function startServer() {
         `[frontend] Production build not found at ${indexHtmlPath}. Run "npm run build" and upload the dist/ folder.`
       );
     }
-    app.all("/api/*", (_req, res) => {
-      res.status(404).json({ error: "API route not found" });
-    });
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir, { index: "index.html" }));
     }

@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import {
   Wallet,
   ArrowDownLeft,
@@ -37,6 +37,9 @@ export function BillingTab({ onUserUpdated }: BillingTabProps) {
 
   const [activeView, setActiveView] = useState<"transactions" | "deposits">("transactions");
 
+  const onUserUpdatedRef = useRef(onUserUpdated);
+  onUserUpdatedRef.current = onUserUpdated;
+
   const loadBilling = useCallback(async () => {
     setLoading(true);
     try {
@@ -50,7 +53,7 @@ export function BillingTab({ onUserUpdated }: BillingTabProps) {
       setSettings(res.settings);
       setTransactions(res.transactions);
       setDeposits(res.deposits);
-      onUserUpdated(res.user);
+      onUserUpdatedRef.current(res.user);
     } catch (err) {
       setNotice({
         tone: "error",
@@ -59,7 +62,7 @@ export function BillingTab({ onUserUpdated }: BillingTabProps) {
     } finally {
       setLoading(false);
     }
-  }, [onUserUpdated]);
+  }, []);
 
   useEffect(() => {
     loadBilling();

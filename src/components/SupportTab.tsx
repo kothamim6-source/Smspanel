@@ -35,15 +35,13 @@ export default function SupportTab() {
       ]);
       setNotices(nRes.notices);
       setTickets(tRes.tickets);
-      if (!selectedId && tRes.tickets.length > 0) {
-        setSelectedId(tRes.tickets[0].id);
-      }
+      setSelectedId((cur) => cur || (tRes.tickets.length > 0 ? tRes.tickets[0].id : null));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load notices and tickets.");
     } finally {
       setLoading(false);
     }
-  }, [selectedId]);
+  }, []);
 
   useEffect(() => {
     void loadData();

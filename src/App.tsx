@@ -425,7 +425,7 @@ export default function App() {
 
           {activeTab === "billing" && (
             <BillingTab
-              onUserUpdated={(updatedUser) => setUser(updatedUser)}
+              onUserUpdated={setUser}
             />
           )}
 
@@ -434,7 +434,7 @@ export default function App() {
           )}
 
           {activeTab === "alerts" && (
-            <AlertsTab user={user} onUserUpdated={(updatedUser) => setUser(updatedUser)} />
+            <AlertsTab user={user} onUserUpdated={setUser} />
           )}
 
           {activeTab === "support" && <SupportTab />}

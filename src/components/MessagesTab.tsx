@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { Search, Copy, Check, Download, RefreshCw, X, Clock } from "lucide-react";
 import { apiRequest, downloadMessagesCsv, formatDateTime } from "../api";
 import type { AllocationMode, MessageRecord } from "../types";
@@ -37,6 +37,7 @@ export function MessagesTab({
     allowedNumbers: string[];
   } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const seenLiveIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!retention.autoCleanupEnabled || retention.otpExpiryMinutes <= 0) return;
@@ -81,6 +82,9 @@ export function MessagesTab({
       }>(`/api/dashboard/messages?${params.toString()}`);
 
       setMessages(res.data);
+      for (const m of res.data) {
+        seenLiveIdsRef.current.add(m.id);
+      }
       setSources(res.sources);
       if (res.statuses) setStatuses(res.statuses);
       if (res.retention) setRetention(res.retention);
@@ -102,8 +106,11 @@ export function MessagesTab({
   useEffect(() => {
     if (liveMessages.length === 0 || page !== 1) return;
     const latest = liveMessages[0];
+    if (seenLiveIdsRef.current.has(latest.id)) return;
     if (initialNumberFilter && latest.number !== initialNumberFilter) return;
     if (source !== "all" && latest.source.toLowerCase() !== source.toLowerCase()) return;
+    if (msgType !== "all" && (latest.type || "a2p").toLowerCase() !== msgType.toLowerCase()) return;
+    if (msgStatus !== "all" && (latest.status || "delivered").toLowerCase() !== msgStatus.toLowerCase()) return;
     if (
       search.trim() &&
       !`${latest.number} ${latest.source} ${latest.message} ${latest.otpCode || ""}`
@@ -113,12 +120,18 @@ export function MessagesTab({
       return;
     }
 
+    seenLiveIdsRef.current.add(latest.id);
+    if (seenLiveIdsRef.current.size > 500) {
+      const first = seenLiveIdsRef.current.values().next().value;
+      if (first) seenLiveIdsRef.current.delete(first);
+    }
+
     setMessages((prev) => {
       if (prev.some((m) => m.id === latest.id)) return prev;
       return [latest, ...prev].slice(0, 30);
     });
     setTotal((prev) => prev + 1);
-  }, [liveMessages, page, initialNumberFilter, source, search]);
+  }, [liveMessages, page, initialNumberFilter, source, msgType, msgStatus, search]);
 
   async function copyOtp(id: string, code: string) {
     try {
