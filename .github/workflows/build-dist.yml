@@ -31,12 +31,14 @@ jobs:
 
       - name: Clean & build dist, server.js, and cPanel dist.zip
         run: |
-          rm -rf dist server.js dist.zip
-          npm run build
+          rm -rf dist server.js dist.zip /tmp/cpanel-pkg
+          NODE_ENV=production npm run build
           rm -rf dist/assets/aistudio
           npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.js
           node --check server.js
-          python3 -c "import json, os, zipfile
+          mkdir -p /tmp/cpanel-pkg
+          python3 -c "import json, os, time, zipfile
+          now = time.localtime()[:6]
           root_pkg = json.load(open('package.json', 'r', encoding='utf-8'))
           prod_pkg = {
               'name': '19-20-sms-panel',
@@ -55,16 +57,45 @@ jobs:
                   'express': root_pkg['dependencies']['express'],
               }
           }
+          pkg_path = '/tmp/cpanel-pkg/package.json'
+          with open(pkg_path, 'w', encoding='utf-8', newline='\n') as f:
+              json.dump(prod_pkg, f, indent=2)
+              f.write('\n')
+          os.chmod(pkg_path, 0o644)
+
+          def add_file(zf, src, arcname):
+              zi = zipfile.ZipInfo(arcname, date_time=now)
+              zi.compress_type = zipfile.ZIP_DEFLATED
+              zi.create_system = 3
+              zi.external_attr = (0o100644 << 16)
+              with open(src, 'rb') as fp:
+                  zf.writestr(zi, fp.read())
+
+          def add_dir(zf, arcname):
+              if not arcname.endswith('/'):
+                  arcname += '/'
+              zi = zipfile.ZipInfo(arcname, date_time=now)
+              zi.create_system = 3
+              zi.external_attr = (0o40755 << 16) | 0x10
+              zf.writestr(zi, b'')
+
           with zipfile.ZipFile('dist.zip', 'w', zipfile.ZIP_DEFLATED) as z:
-              z.write('server.js', 'server.js')
-              z.writestr('package.json', json.dumps(prod_pkg, indent=2) + '\n')
+              add_file(z, pkg_path, 'package.json')
+              add_file(z, 'server.js', 'server.js')
               if os.path.exists('.env.example'):
-                  z.write('.env.example', '.env.example')
-              for root, _, files in os.walk('dist'):
+                  add_file(z, '.env.example', '.env.example')
+              add_dir(z, 'dist')
+              for root, dirs, files in os.walk('dist'):
+                  dirs.sort()
+                  for d in dirs:
+                      rel = os.path.relpath(os.path.join(root, d), '.')
+                      add_dir(z, rel)
                   for name in sorted(files):
                       full = os.path.join(root, name)
-                      z.write(full, os.path.relpath(full, '.'))
+                      rel = os.path.relpath(full, '.')
+                      add_file(z, full, rel)
           "
+          rm -rf /tmp/cpanel-pkg
           ls -lh dist/ dist/assets/ server.js dist.zip
 
       - name: Upload cPanel build artifact
