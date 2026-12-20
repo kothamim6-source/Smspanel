@@ -4666,7 +4666,17 @@ app.post(
     }
 
     const rawData = backup.data;
-    if (typeof backup.checksum === "string" && /^[a-f0-9]{64}$/i.test(backup.checksum)) {
+    if (backup.checksum !== undefined && backup.checksum !== null && backup.checksum !== "") {
+      if (typeof backup.checksum !== "string" || !/^[a-f0-9]{64}$/i.test(backup.checksum)) {
+        res.status(400).json({
+          success: false,
+          error: {
+            code: "CHECKSUM_MISMATCH",
+            message: "Backup integrity check failed. Invalid checksum format.",
+          },
+        });
+        return;
+      }
       const actual = crypto.createHash("sha256").update(JSON.stringify(rawData)).digest("hex");
       const provided = backup.checksum.toLowerCase();
       if (actual.length !== provided.length || !crypto.timingSafeEqual(Buffer.from(actual), Buffer.from(provided))) {
