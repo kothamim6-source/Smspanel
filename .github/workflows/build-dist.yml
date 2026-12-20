@@ -29,14 +29,24 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Clean & build dist folder and server.js
+      - name: Clean & build dist, server.js, and dist.zip
         run: |
-          rm -rf dist server.js
+          rm -rf dist server.js dist.zip
           npm run build
           rm -rf dist/assets/aistudio
           npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.js
           node --check server.js
-          ls -lh dist/ dist/assets/ server.js
+          python3 -c "import os, zipfile
+          with zipfile.ZipFile('dist.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+              for f in ['server.js', 'package.json', '.env.example']:
+                  if os.path.exists(f):
+                      z.write(f, f)
+              for root, _, files in os.walk('dist'):
+                  for name in sorted(files):
+                      full = os.path.join(root, name)
+                      z.write(full, os.path.relpath(full, '.'))
+          "
+          ls -lh dist/ dist/assets/ server.js dist.zip
 
       - name: Upload cPanel build artifact
         uses: actions/upload-artifact@v4
@@ -49,14 +59,14 @@ jobs:
             .env.example
           if-no-files-found: error
 
-      - name: Commit dist and server.js back to repo
+      - name: Commit dist, server.js, and dist.zip back to repo
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A dist server.js
+          git add -A dist server.js dist.zip
           if git diff --staged --quiet; then
-            echo "No changes in dist or server.js"
+            echo "No changes in dist, server.js, or dist.zip"
           else
-            git commit -m "Build dist folder and server.js [skip ci]"
+            git commit -m "Build dist folder, server.js and dist.zip [skip ci]"
             git push
           fi

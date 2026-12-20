@@ -5,7 +5,6 @@ import fs from "fs";
 import net from "net";
 import path from "path";
 import express, { type Request, type Response, type NextFunction } from "express";
-import { createServer as createViteServer } from "vite";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -4949,6 +4948,7 @@ app.post(
 
 async function startServer(): Promise<void> {
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",

@@ -6,7 +6,6 @@ import fs from "fs";
 import net from "net";
 import path from "path";
 import express from "express";
-import { createServer as createViteServer } from "vite";
 var PORT = Number(process.env.PORT) || 3e3;
 var SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
 var DATA_DIR = path.resolve(process.cwd(), "data");
@@ -4046,6 +4045,7 @@ app.post(
 );
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa"
