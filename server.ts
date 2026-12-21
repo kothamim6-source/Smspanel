@@ -294,16 +294,16 @@ declare global {
 // Security & Config Constants
 // ---------------------------------------------------------------------------
 
-const APP_ROOT =
-  typeof import.meta.dirname === "string"
-    ? import.meta.dirname
-    : (() => {
-        try {
-          return path.dirname(fileURLToPath(import.meta.url));
-        } catch {
-          return process.cwd();
-        }
-      })();
+const APP_ROOT = (() => {
+  if (typeof import.meta.dirname === "string" && import.meta.dirname.length > 0) {
+    return import.meta.dirname;
+  }
+  try {
+    return path.dirname(fileURLToPath(import.meta.url));
+  } catch {
+    return process.cwd();
+  }
+})();
 
 try {
   dotenv.config({ path: path.resolve(APP_ROOT, ".env"), override: false });
@@ -5214,6 +5214,7 @@ function resolveFrontendDist(): { distDir: string; indexHtmlPath: string; exists
   const candidates = [
     path.resolve(APP_ROOT, "dist"),
     path.resolve(process.cwd(), "dist"),
+    ...(process.argv[1] ? [path.resolve(path.dirname(path.resolve(process.argv[1])), "dist")] : []),
     path.resolve(APP_ROOT, "dist", "dist"),
   ];
   for (const dir of candidates) {
@@ -5231,10 +5232,10 @@ function resolveFrontendDist(): { distDir: string; indexHtmlPath: string; exists
 }
 
 async function startServer(): Promise<void> {
-  const { distDir, indexHtmlPath, exists: hasDist } = resolveFrontendDist();
-  const useProdStatic =
+  const { exists: hasDist } = resolveFrontendDist();
+  let useProdStatic =
     process.env.NODE_ENV === "production" ||
-    (hasDist && !fs.existsSync(path.resolve(APP_ROOT, "vite.config.ts")));
+    !fs.existsSync(path.resolve(APP_ROOT, "vite.config.ts"));
 
   // Return clean JSON 404 for unknown API endpoints instead of SPA HTML (dev and prod)
   app.all("/api/*", (_req, res) => {
@@ -5242,29 +5243,52 @@ async function startServer(): Promise<void> {
   });
 
   if (!useProdStatic) {
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
-    app.use(vite.middlewares);
-  } else {
+    try {
+      const { createServer: createViteServer } = await import("vite");
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa",
+      });
+      app.use(vite.middlewares);
+    } catch {
+      useProdStatic = true;
+    }
+  }
+
+  if (useProdStatic) {
     if (!hasDist) {
       console.warn(
         `[frontend] Production build not found (checked APP_ROOT=${APP_ROOT}, cwd=${process.cwd()}). Extract dist.zip directly into the app root so dist/index.html sits next to server.js.`
       );
     }
 
-    if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir, { index: "index.html" }));
-    }
+    // Dynamically serve static files from the resolved dist directory so assets work
+    // even if dist/ is extracted or replaced after server startup.
+    const staticHandlers = new Map<string, express.RequestHandler>();
+    app.use((req, res, next) => {
+      if (req.path === "/api" || req.path.startsWith("/api/")) {
+        next();
+        return;
+      }
+      const resolved = resolveFrontendDist();
+      if (!resolved.exists) {
+        next();
+        return;
+      }
+      let handler = staticHandlers.get(resolved.distDir);
+      if (!handler) {
+        handler = express.static(resolved.distDir, { index: "index.html" });
+        staticHandlers.set(resolved.distDir, handler);
+      }
+      handler(req, res, next);
+    });
 
     // Avoid serving index.html with text/html MIME for missing static asset files
     app.get("/assets/*", (_req, res) => {
       res.status(404).send("Asset not found");
     });
 
-    // SPA client-side routing fallback
+    // SPA client-side routing fallback for all non-API GET requests
     app.get("*", (req, res) => {
       const resolved = resolveFrontendDist();
       if (resolved.exists) {

@@ -7,7 +7,10 @@ import net from "net";
 import path from "path";
 import { fileURLToPath } from "url";
 import express from "express";
-var APP_ROOT = typeof import.meta.dirname === "string" ? import.meta.dirname : (() => {
+var APP_ROOT = (() => {
+  if (typeof import.meta.dirname === "string" && import.meta.dirname.length > 0) {
+    return import.meta.dirname;
+  }
   try {
     return path.dirname(fileURLToPath(import.meta.url));
   } catch {
@@ -4266,6 +4269,7 @@ function resolveFrontendDist() {
   const candidates = [
     path.resolve(APP_ROOT, "dist"),
     path.resolve(process.cwd(), "dist"),
+    ...process.argv[1] ? [path.resolve(path.dirname(path.resolve(process.argv[1])), "dist")] : [],
     path.resolve(APP_ROOT, "dist", "dist")
   ];
   for (const dir of candidates) {
@@ -4282,27 +4286,47 @@ function resolveFrontendDist() {
   };
 }
 async function startServer() {
-  const { distDir, indexHtmlPath, exists: hasDist } = resolveFrontendDist();
-  const useProdStatic = process.env.NODE_ENV === "production" || hasDist && !fs.existsSync(path.resolve(APP_ROOT, "vite.config.ts"));
+  const { exists: hasDist } = resolveFrontendDist();
+  let useProdStatic = process.env.NODE_ENV === "production" || !fs.existsSync(path.resolve(APP_ROOT, "vite.config.ts"));
   app.all("/api/*", (_req, res) => {
     res.status(404).json({ error: "API route not found" });
   });
   if (!useProdStatic) {
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa"
-    });
-    app.use(vite.middlewares);
-  } else {
+    try {
+      const { createServer: createViteServer } = await import("vite");
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa"
+      });
+      app.use(vite.middlewares);
+    } catch {
+      useProdStatic = true;
+    }
+  }
+  if (useProdStatic) {
     if (!hasDist) {
       console.warn(
         `[frontend] Production build not found (checked APP_ROOT=${APP_ROOT}, cwd=${process.cwd()}). Extract dist.zip directly into the app root so dist/index.html sits next to server.js.`
       );
     }
-    if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir, { index: "index.html" }));
-    }
+    const staticHandlers = /* @__PURE__ */ new Map();
+    app.use((req, res, next) => {
+      if (req.path === "/api" || req.path.startsWith("/api/")) {
+        next();
+        return;
+      }
+      const resolved = resolveFrontendDist();
+      if (!resolved.exists) {
+        next();
+        return;
+      }
+      let handler = staticHandlers.get(resolved.distDir);
+      if (!handler) {
+        handler = express.static(resolved.distDir, { index: "index.html" });
+        staticHandlers.set(resolved.distDir, handler);
+      }
+      handler(req, res, next);
+    });
     app.get("/assets/*", (_req, res) => {
       res.status(404).send("Asset not found");
     });
