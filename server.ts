@@ -5053,10 +5053,28 @@ function bindServer(target: number | string, allowEphemeralFallback: boolean): v
   });
 }
 
+function resolveFrontendDist(): { distDir: string; indexHtmlPath: string; exists: boolean } {
+  const candidates = [
+    path.resolve(APP_ROOT, "dist"),
+    path.resolve(process.cwd(), "dist"),
+    path.resolve(APP_ROOT, "dist", "dist"),
+  ];
+  for (const dir of candidates) {
+    const idx = path.resolve(dir, "index.html");
+    if (fs.existsSync(idx)) {
+      return { distDir: dir, indexHtmlPath: idx, exists: true };
+    }
+  }
+  const fallbackDir = path.resolve(APP_ROOT, "dist");
+  return {
+    distDir: fallbackDir,
+    indexHtmlPath: path.resolve(fallbackDir, "index.html"),
+    exists: false,
+  };
+}
+
 async function startServer(): Promise<void> {
-  const distDir = path.resolve(APP_ROOT, "dist");
-  const indexHtmlPath = path.resolve(distDir, "index.html");
-  const hasDist = fs.existsSync(indexHtmlPath);
+  const { distDir, indexHtmlPath, exists: hasDist } = resolveFrontendDist();
   const useProdStatic =
     process.env.NODE_ENV === "production" ||
     (hasDist && !fs.existsSync(path.resolve(APP_ROOT, "vite.config.ts")));
@@ -5076,7 +5094,7 @@ async function startServer(): Promise<void> {
   } else {
     if (!hasDist) {
       console.warn(
-        `[frontend] Production build not found at ${indexHtmlPath}. Run "npm run build" and upload the dist/ folder.`
+        `[frontend] Production build not found (checked APP_ROOT=${APP_ROOT}, cwd=${process.cwd()}). Extract dist.zip directly into the app root so dist/index.html sits next to server.js.`
       );
     }
 
@@ -5091,10 +5109,11 @@ async function startServer(): Promise<void> {
 
     // SPA client-side routing fallback
     app.get("*", (req, res) => {
-      if (fs.existsSync(indexHtmlPath)) {
-        res.sendFile(indexHtmlPath, (err) => {
+      const resolved = resolveFrontendDist();
+      if (resolved.exists) {
+        res.sendFile(resolved.indexHtmlPath, (err) => {
           if (err && !res.headersSent) {
-            console.error(`[frontend] Failed to serve ${indexHtmlPath} for ${req.path}:`, err);
+            console.error(`[frontend] Failed to serve ${resolved.indexHtmlPath} for ${req.path}:`, err);
             res.status(500).send("Unable to load application frontend.");
           }
         });
@@ -5102,7 +5121,7 @@ async function startServer(): Promise<void> {
         res
           .status(503)
           .type("text/plain")
-          .send("Frontend build missing (dist/index.html not found). Run npm run build and upload dist/.");
+          .send("Frontend build missing (dist/index.html not found). Extract dist.zip next to server.js and restart the app.");
       }
     });
   }
