@@ -1,13 +1,19 @@
 import { useEffect, useState, useCallback } from "react";
-import { Search, Copy, Check, MessageSquare, RefreshCw, Globe2 } from "lucide-react";
+import { Search, Copy, Check, MessageSquare, RefreshCw, Globe2, Code2 } from "lucide-react";
 import { apiRequest, formatDateTime } from "../api";
 import type { AllocationMode, NumberRecord } from "../types";
 
 interface NumbersTabProps {
   onViewMessages: (number: string) => void;
+  apiOnlyOtpMode?: boolean;
+  onOpenApiDocs?: () => void;
 }
 
-export function NumbersTab({ onViewMessages }: NumbersTabProps) {
+export function NumbersTab({
+  onViewMessages,
+  apiOnlyOtpMode = false,
+  onOpenApiDocs,
+}: NumbersTabProps) {
   const [numbers, setNumbers] = useState<NumberRecord[]>([]);
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
@@ -16,6 +22,7 @@ export function NumbersTab({ onViewMessages }: NumbersTabProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [copiedNum, setCopiedNum] = useState<string | null>(null);
+  const [copiedApiNum, setCopiedApiNum] = useState<string | null>(null);
   const [allocation, setAllocation] = useState<{
     mode: AllocationMode;
     allowedRanges: string[];
@@ -56,6 +63,17 @@ export function NumbersTab({ onViewMessages }: NumbersTabProps) {
       await navigator.clipboard.writeText(num);
       setCopiedNum(num);
       setTimeout(() => setCopiedNum((c) => (c === num ? null : c)), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  }
+
+  async function copyApiEndpoint(num: string) {
+    const url = `${window.location.origin}/api/v1/messages?number=${encodeURIComponent(num)}&otp_only=1&per_page=5`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedApiNum(num);
+      setTimeout(() => setCopiedApiNum((c) => (c === num ? null : c)), 1500);
     } catch {
       // ignore clipboard errors
     }
@@ -104,6 +122,24 @@ export function NumbersTab({ onViewMessages }: NumbersTabProps) {
               {allocation.allowedRanges.length === 0 && allocation.allowedNumbers.length === 0 && "No ranges assigned yet"}
             </span>
           </span>
+        </div>
+      )}
+
+      {apiOnlyOtpMode && (
+        <div className="rounded-xl bg-[#0F1629] border border-[#2B3B63] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+          <span className="text-slate-300">
+            OTPs for these numbers are fetched directly via your REST API key (<code className="font-mono text-blue-300">GET /api/v1/messages?number=...</code>).
+          </span>
+          {onOpenApiDocs && (
+            <button
+              type="button"
+              onClick={onOpenApiDocs}
+              className="inline-flex items-center gap-1.5 text-violet-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Code2 className="h-3.5 w-3.5" />
+              <span>API Key &amp; Docs</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -174,14 +210,35 @@ export function NumbersTab({ onViewMessages }: NumbersTabProps) {
                       {formatDateTime(n.assigned_at)}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => onViewMessages(n.number)}
-                        className="inline-flex items-center gap-1.5 text-xs text-violet-300 hover:text-white transition-colors cursor-pointer"
-                      >
-                        <MessageSquare className="h-3.5 w-3.5" />
-                        <span>View OTPs</span>
-                      </button>
+                      {apiOnlyOtpMode ? (
+                        <button
+                          type="button"
+                          onClick={() => copyApiEndpoint(n.number)}
+                          className="inline-flex items-center gap-1.5 text-xs text-violet-300 hover:text-white transition-colors cursor-pointer"
+                          title="Copy API URL to fetch OTPs for this number"
+                        >
+                          {copiedApiNum === n.number ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              <span className="text-emerald-300">URL Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Code2 className="h-3.5 w-3.5" />
+                              <span>Copy OTP API</span>
+                            </>
+                          )}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onViewMessages(n.number)}
+                          className="inline-flex items-center gap-1.5 text-xs text-violet-300 hover:text-white transition-colors cursor-pointer"
+                        >
+                          <MessageSquare className="h-3.5 w-3.5" />
+                          <span>View OTPs</span>
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))

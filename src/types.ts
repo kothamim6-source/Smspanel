@@ -103,12 +103,16 @@ export interface OverviewResponse {
   topNumbers: { number: string; range_name: string; count: number }[];
   recentActivity: ActivityEvent[];
   announcements?: AnnouncementItem[];
+  access?: {
+    allowUserDashboardOtpView: boolean;
+  };
   billing?: {
     balanceUsd: number;
     defaultOtpCostUsd: number;
     effectiveOtpCostUsd: number;
     chargeOnApiMessageRead: boolean;
     minimumBalanceEnabled: boolean;
+    allowUserDashboardOtpView?: boolean;
   };
   allocation?: {
     mode: AllocationMode;
@@ -157,6 +161,7 @@ export interface BillingSettings {
   defaultOtpCostUsd: number;
   chargeOnApiMessageRead: boolean;
   minimumBalanceEnabled: boolean;
+  allowUserDashboardOtpView?: boolean;
   paymentInstructions: string;
 }
 

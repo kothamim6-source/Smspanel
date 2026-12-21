@@ -52,7 +52,12 @@ export async function downloadMessagesCsv(): Promise<void> {
   if (memoryToken) headers.set("Authorization", `Bearer ${memoryToken}`);
   const res = await fetch("/api/dashboard/messages/export.csv", { headers });
   if (!res.ok) {
-    throw new ApiError("Failed to export CSV.", res.status);
+    const err = await res.json().catch(() => null);
+    throw new ApiError(
+      err?.error?.message || "Failed to export CSV.",
+      res.status,
+      err?.error?.code
+    );
   }
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);

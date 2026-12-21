@@ -189,7 +189,14 @@ export default function App() {
       .catch(() => {});
   }
 
+  const canViewDashboardOtps =
+    !user ? false : user.role === "admin" || Boolean(overview?.access?.allowUserDashboardOtpView);
+
   function handleViewNumberMessages(num: string) {
+    if (!canViewDashboardOtps) {
+      setActiveTab("api");
+      return;
+    }
     setNumberFilter(num);
     setActiveTab("messages");
   }
@@ -245,6 +252,7 @@ export default function App() {
   const visibleNav = navItems.filter((item) => {
     if (item.adminOnly && user.role !== "admin") return false;
     if (item.resellerOnly && !user.isReseller && user.role !== "admin") return false;
+    if (item.id === "messages" && !canViewDashboardOtps) return false;
     return true;
   });
   const activeLabel = visibleNav.find((n) => n.id === activeTab)?.label || "Live Traffic";
@@ -410,15 +418,44 @@ export default function App() {
           )}
 
           {activeTab === "messages" && (
-            <MessagesTab
-              initialNumberFilter={numberFilter}
-              onClearNumberFilter={() => setNumberFilter("")}
-              liveMessages={liveMessages}
-            />
+            canViewDashboardOtps ? (
+              <MessagesTab
+                initialNumberFilter={numberFilter}
+                onClearNumberFilter={() => setNumberFilter("")}
+                liveMessages={liveMessages}
+              />
+            ) : (
+              <div className="rounded-xl bg-[#0F1629] border border-[#1E2A45] p-8 text-center space-y-4">
+                <div className="mx-auto w-11 h-11 rounded-xl bg-blue-600/15 border border-blue-500/30 flex items-center justify-center text-blue-400">
+                  <Code2 className="h-5 w-5" />
+                </div>
+                <div className="space-y-1.5 max-w-md mx-auto">
+                  <h2 className="text-base font-semibold text-white">
+                    OTP delivery is API-only for user accounts
+                  </h2>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Fetch assigned numbers via <code className="font-mono text-slate-200">GET /api/v1/numbers</code> and
+                    retrieve OTP codes directly via <code className="font-mono text-slate-200">GET /api/v1/messages?number=...</code> using your personal API key.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("api")}
+                  className="inline-flex items-center gap-2 rounded-lg bg-gradient-to-r from-blue-600 to-violet-600 hover:from-blue-500 hover:to-violet-500 px-4 py-2 text-xs font-medium text-white cursor-pointer"
+                >
+                  <Code2 className="h-3.5 w-3.5" />
+                  <span>Open API Access</span>
+                </button>
+              </div>
+            )
           )}
 
           {activeTab === "numbers" && (
-            <NumbersTab onViewMessages={handleViewNumberMessages} />
+            <NumbersTab
+              onViewMessages={handleViewNumberMessages}
+              apiOnlyOtpMode={!canViewDashboardOtps}
+              onOpenApiDocs={() => setActiveTab("api")}
+            />
           )}
 
           {activeTab === "reports" && <ReportsTab />}

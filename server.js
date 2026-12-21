@@ -167,6 +167,7 @@ function defaultStore() {
       defaultOtpCostUsd: 0,
       chargeOnApiMessageRead: false,
       minimumBalanceEnabled: true,
+      allowUserDashboardOtpView: false,
       paymentInstructions: "Submit your deposit amount and transaction reference. Your balance will be credited once verified."
     },
     billingTransactions: [],
@@ -378,6 +379,41 @@ function syncEnvAdmin() {
 syncEnvAdmin();
 function normalizeDigits(val) {
   return String(val || "").replace(/\D/g, "");
+}
+function matchesNumberFilter(recordNumber, filterValue) {
+  const cleanRecord = String(recordNumber || "").trim();
+  const cleanFilter = String(filterValue || "").trim();
+  if (!cleanFilter) return true;
+  if (cleanRecord === cleanFilter) return true;
+  const recordDigits = normalizeDigits(cleanRecord);
+  const filterDigits = normalizeDigits(cleanFilter);
+  return filterDigits.length >= 3 && recordDigits === filterDigits;
+}
+function canUserViewDashboardOtps(user) {
+  return user.role === "admin" || Boolean(store.billingSettings.allowUserDashboardOtpView);
+}
+function redactActivityForUser(event, user) {
+  if (!user || canUserViewDashboardOtps(user)) return event;
+  if (event.type !== "otp") return event;
+  return {
+    ...event,
+    detail: event.number ? `SMS received on ${event.number} (fetch OTP via API)` : "New SMS received (fetch OTP via API)"
+  };
+}
+function disconnectUserSseAndCleanup(userId) {
+  apiRateWindows.delete(userId);
+  for (const [ticket, info] of sseTickets.entries()) {
+    if (info.userId === userId) sseTickets.delete(ticket);
+  }
+  for (const [clientId, client] of sseClients.entries()) {
+    if (client.userId === userId) {
+      sseClients.delete(clientId);
+      try {
+        client.res.end();
+      } catch {
+      }
+    }
+  }
 }
 function canUserAccessNumber(user, number, rangeName = "") {
   if (user.role === "admin" || user.allocationMode !== "restricted") return true;
@@ -845,12 +881,25 @@ function runAutoExpiryCleanup(force = false) {
   return { purgedMessages, purgedLogs };
 }
 function broadcastEvent(event, data, adminOnly = false) {
-  const payload = `event: ${event}
+  const defaultPayload = `event: ${event}
 data: ${JSON.stringify(data)}
 
 `;
   for (const [id, client] of sseClients.entries()) {
-    if (adminOnly && client.role !== "admin") continue;
+    const user = store.users.find((u) => u.id === client.userId);
+    if (!user || user.banned) {
+      sseClients.delete(id);
+      try {
+        client.res.end();
+      } catch {
+      }
+      continue;
+    }
+    if (adminOnly && user.role !== "admin") continue;
+    const payload = event === "activity" && data && typeof data === "object" ? `event: activity
+data: ${JSON.stringify(redactActivityForUser(data, user))}
+
+` : defaultPayload;
     try {
       client.res.write(payload);
     } catch {
@@ -867,6 +916,7 @@ data: ${JSON.stringify(serialized)}
   for (const [id, client] of sseClients.entries()) {
     const user = store.users.find((u) => u.id === client.userId);
     if (!user || user.banned) continue;
+    if (!canUserViewDashboardOtps(user)) continue;
     if (!canUserAccessNumber(user, record.number, record.range_name)) continue;
     try {
       client.res.write(payload);
@@ -1031,13 +1081,17 @@ function buildOverviewData(forUser) {
     traffic,
     topSources,
     topNumbers,
-    recentActivity: isRestrictedUser ? store.activity.filter((a) => !a.number || canUserAccessNumber(forUser, a.number, "")).slice(0, 25) : store.activity.slice(0, 25),
+    recentActivity: (isRestrictedUser ? store.activity.filter((a) => !a.number || canUserAccessNumber(forUser, a.number, "")).slice(0, 25) : store.activity.slice(0, 25)).map((a) => redactActivityForUser(a, forUser)),
+    access: {
+      allowUserDashboardOtpView: Boolean(store.billingSettings.allowUserDashboardOtpView)
+    },
     billing: forUser ? {
       balanceUsd: roundMoney(forUser.balanceUsd),
       defaultOtpCostUsd: roundMoney(store.billingSettings.defaultOtpCostUsd),
       effectiveOtpCostUsd: getEffectiveOtpCost(forUser),
       chargeOnApiMessageRead: store.billingSettings.chargeOnApiMessageRead,
-      minimumBalanceEnabled: store.billingSettings.minimumBalanceEnabled
+      minimumBalanceEnabled: store.billingSettings.minimumBalanceEnabled,
+      allowUserDashboardOtpView: Boolean(store.billingSettings.allowUserDashboardOtpView)
     } : void 0,
     allocation: forUser ? {
       mode: forUser.allocationMode,
@@ -2058,6 +2112,16 @@ app.get("/api/dashboard/numbers", requireAuth, (req, res) => {
 });
 app.get("/api/dashboard/messages", requireAuth, (req, res) => {
   const user = req.authUser;
+  if (!canUserViewDashboardOtps(user)) {
+    res.status(403).json({
+      success: false,
+      error: {
+        code: "API_ONLY_OTP_ACCESS",
+        message: "Dashboard OTP viewing is disabled for user accounts. Use GET /api/v1/messages with your API key."
+      }
+    });
+    return;
+  }
   const search = String(req.query.search || "").trim().toLowerCase();
   const sourceFilter = String(req.query.source || "").trim().toLowerCase();
   const typeFilter = String(req.query.type || "").trim().toLowerCase();
@@ -2068,7 +2132,7 @@ app.get("/api/dashboard/messages", requireAuth, (req, res) => {
   const scoped = filterMessagesForUser(user, store.messages);
   let filtered = scoped;
   if (numberFilter) {
-    filtered = filtered.filter((m) => m.number === numberFilter);
+    filtered = filtered.filter((m) => matchesNumberFilter(m.number, numberFilter));
   }
   if (sourceFilter && sourceFilter !== "all") {
     filtered = filtered.filter((m) => m.source.toLowerCase() === sourceFilter);
@@ -2109,6 +2173,16 @@ app.get("/api/dashboard/messages", requireAuth, (req, res) => {
 });
 app.get("/api/dashboard/messages/export.csv", requireAuth, (req, res) => {
   const user = req.authUser;
+  if (!canUserViewDashboardOtps(user)) {
+    res.status(403).json({
+      success: false,
+      error: {
+        code: "API_ONLY_OTP_ACCESS",
+        message: "Dashboard OTP CSV export is disabled for user accounts. Use GET /api/v1/messages with your API key."
+      }
+    });
+    return;
+  }
   const scoped = filterMessagesForUser(user, store.messages);
   const header = ["Received At", "Source", "Number", "OTP Code", "Message", "Range", "Rate", "Currency", "Via", "Expires At"];
   const rows = scoped.slice(0, 2e3).map(
@@ -2165,6 +2239,20 @@ app.post("/api/billing/deposits", requireAuth, (req, res) => {
     res.status(400).json({
       success: false,
       error: { code: "INVALID_REFERENCE", message: "Transaction ID / reference is required." }
+    });
+    return;
+  }
+  const refLower = reference.toLowerCase();
+  const duplicateRef = store.depositRequests.some(
+    (d) => d.reference.trim().toLowerCase() === refLower && (d.status === "pending" || d.status === "approved")
+  );
+  if (duplicateRef) {
+    res.status(409).json({
+      success: false,
+      error: {
+        code: "DUPLICATE_REFERENCE",
+        message: "This transaction reference has already been submitted."
+      }
     });
     return;
   }
@@ -2280,6 +2368,7 @@ app.get("/api/v1/messages", requireUserApiKey, (req, res) => {
   const sourceFilter = String(req.query.source || "").trim().toLowerCase();
   const typeFilter = String(req.query.type || "").trim().toLowerCase();
   const statusFilter = String(req.query.status || "").trim().toLowerCase();
+  const otpOnly = String(req.query.otp_only || "").trim().toLowerCase();
   const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
   const startDate = String(req.query.start_date || "").trim();
   const endDate = String(req.query.end_date || "").trim();
@@ -2300,10 +2389,11 @@ app.get("/api/v1/messages", requireUserApiKey, (req, res) => {
     return;
   }
   let filtered = filterMessagesForUser(user, store.messages);
-  if (numberFilter) filtered = filtered.filter((m) => m.number === numberFilter);
+  if (numberFilter) filtered = filtered.filter((m) => matchesNumberFilter(m.number, numberFilter));
   if (sourceFilter) filtered = filtered.filter((m) => m.source.toLowerCase() === sourceFilter);
   if (typeFilter && typeFilter !== "all") filtered = filtered.filter((m) => (m.type || "a2p").toLowerCase() === typeFilter);
   if (statusFilter && statusFilter !== "all") filtered = filtered.filter((m) => (m.status || "delivered").toLowerCase() === statusFilter);
+  if (otpOnly === "1" || otpOnly === "true") filtered = filtered.filter((m) => Boolean(m.otpCode));
   if (startDate) {
     const startMs = Date.parse(`${startDate}T00:00:00Z`);
     filtered = filtered.filter((m) => Date.parse(m.received_at) >= startMs);
@@ -2450,7 +2540,7 @@ app.post("/api/admin/users", requireAdmin, (req, res) => {
   const username = String(req.body?.username || "").trim();
   const password = String(req.body?.password || "");
   const displayName = String(req.body?.displayName || username).trim().slice(0, 60);
-  const email = String(req.body?.email || "").trim().slice(0, 120);
+  const email = String(req.body?.email || "").trim().toLowerCase().slice(0, 120);
   const role = req.body?.role === "admin" ? "admin" : "user";
   const rateLimitPerMin = Math.min(600, Math.max(1, Number(req.body?.rateLimitPerMin) || 30));
   const notes = String(req.body?.notes || "").trim().slice(0, 300);
@@ -2464,6 +2554,10 @@ app.post("/api/admin/users", requireAdmin, (req, res) => {
   }
   if (store.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
     res.status(409).json({ success: false, error: { code: "USERNAME_EXISTS", message: "Username already exists." } });
+    return;
+  }
+  if (email && store.users.some((u) => u.email && u.email.toLowerCase() === email)) {
+    res.status(409).json({ success: false, error: { code: "EMAIL_EXISTS", message: "Email address is already in use." } });
     return;
   }
   const { salt, hash } = hashPassword(password);
@@ -2518,7 +2612,12 @@ app.patch("/api/admin/users/:id", requireAdmin, (req, res) => {
     user.displayName = req.body.displayName.trim().slice(0, 60) || user.username;
   }
   if (typeof req.body?.email === "string") {
-    user.email = req.body.email.trim().slice(0, 120);
+    const cleanEmail = req.body.email.trim().toLowerCase().slice(0, 120);
+    if (cleanEmail && store.users.some((u) => u.id !== user.id && u.email && u.email.toLowerCase() === cleanEmail)) {
+      res.status(409).json({ success: false, error: { code: "EMAIL_EXISTS", message: "Email address is already in use." } });
+      return;
+    }
+    user.email = cleanEmail;
   }
   if (typeof req.body?.notes === "string") {
     user.notes = req.body.notes.trim().slice(0, 300);
@@ -2583,6 +2682,9 @@ app.patch("/api/admin/users/:id", requireAdmin, (req, res) => {
     user.passwordHash = hash;
   }
   persistStoreImmediate();
+  if (user.banned) {
+    disconnectUserSseAndCleanup(user.id);
+  }
   pushActivity({
     type: "system",
     title: "User account updated",
@@ -2613,6 +2715,7 @@ app.delete("/api/admin/users/:id", requireAdmin, (req, res) => {
     return;
   }
   const [removed] = store.users.splice(idx, 1);
+  disconnectUserSseAndCleanup(removed.id);
   persistStoreImmediate();
   pushActivity({
     type: "system",
@@ -2785,6 +2888,9 @@ app.put("/api/admin/billing/settings", requireAdmin, (req, res) => {
   }
   if (typeof req.body?.minimumBalanceEnabled === "boolean") {
     store.billingSettings.minimumBalanceEnabled = req.body.minimumBalanceEnabled;
+  }
+  if (typeof req.body?.allowUserDashboardOtpView === "boolean") {
+    store.billingSettings.allowUserDashboardOtpView = req.body.allowUserDashboardOtpView;
   }
   if (typeof req.body?.paymentInstructions === "string") {
     store.billingSettings.paymentInstructions = req.body.paymentInstructions.trim().slice(0, 600);
@@ -3083,7 +3189,18 @@ app.put("/api/alerts/settings", requireAuth, async (req, res) => {
   const a = user.alertSettings;
   if (typeof req.body?.telegramEnabled === "boolean") a.telegramEnabled = req.body.telegramEnabled;
   if (typeof req.body?.telegramChatId === "string") {
-    a.telegramChatId = req.body.telegramChatId.trim().slice(0, 64);
+    const cleanChatId = req.body.telegramChatId.trim().slice(0, 64);
+    if (cleanChatId && !/^-?\d{5,20}$|^@[a-zA-Z0-9_]{5,32}$/.test(cleanChatId)) {
+      res.status(400).json({
+        success: false,
+        error: {
+          code: "INVALID_TELEGRAM_CHAT_ID",
+          message: "Telegram chat ID must be a numeric ID (e.g. 123456789) or @username."
+        }
+      });
+      return;
+    }
+    a.telegramChatId = cleanChatId;
   }
   if (typeof req.body?.webhookEnabled === "boolean") a.webhookEnabled = req.body.webhookEnabled;
   if (typeof req.body?.webhookUrl === "string") {
@@ -3374,6 +3491,9 @@ app.patch("/api/reseller/sub-users/:id", requireResellerOrAdmin, (req, res) => {
     }
   }
   persistStoreImmediate();
+  if (sub.banned) {
+    disconnectUserSseAndCleanup(sub.id);
+  }
   res.json({ success: true, user: toPublicUser(sub) });
 });
 app.post("/api/reseller/sub-users/:id/transfer", requireResellerOrAdmin, (req, res) => {
@@ -3831,7 +3951,19 @@ app.post(
     let noticesAdded = 0;
     let pricingAdded = 0;
     if (mode === "replace") {
-      store.users = importedUsers;
+      const dedupUsers = [];
+      const seenUsernames = /* @__PURE__ */ new Set();
+      const seenEmails = /* @__PURE__ */ new Set();
+      for (const u of importedUsers) {
+        const uKey = u.username.toLowerCase();
+        const eKey = u.email ? u.email.toLowerCase() : "";
+        if (seenUsernames.has(uKey)) continue;
+        if (eKey && seenEmails.has(eKey)) continue;
+        seenUsernames.add(uKey);
+        if (eKey) seenEmails.add(eKey);
+        dedupUsers.push(u);
+      }
+      store.users = dedupUsers;
       if (!store.users.some((u) => u.id === currentAdmin.id)) {
         const hasSameUsername = store.users.find(
           (u) => u.username.toLowerCase() === currentAdmin.username.toLowerCase()
@@ -3924,9 +4056,17 @@ app.post(
         if (idx >= 0) {
           const existing = store.users[idx];
           const isSelf = existing.id === currentAdmin.id;
+          const usernameTaken = store.users.some(
+            (u, i) => i !== idx && u.username.toLowerCase() === incoming.username.toLowerCase()
+          );
+          const emailTaken = Boolean(incoming.email) && store.users.some(
+            (u, i) => i !== idx && u.email && u.email.toLowerCase() === incoming.email.toLowerCase()
+          );
           store.users[idx] = {
             ...incoming,
             id: existing.id,
+            username: usernameTaken ? existing.username : incoming.username,
+            email: emailTaken ? existing.email : incoming.email,
             role: isSelf ? "admin" : incoming.role,
             banned: isSelf ? false : incoming.banned
           };
@@ -4091,10 +4231,9 @@ app.post(
   }
 );
 app.get("/api/health", (_req, res) => {
-  const indexHtml = path.resolve(APP_ROOT, "dist", "index.html");
   res.json({
     status: "ok",
-    frontendBuilt: fs.existsSync(indexHtml),
+    frontendBuilt: resolveFrontendDist().exists,
     uptimeSeconds: Math.round(process.uptime())
   });
 });

@@ -64,10 +64,10 @@ curl -H "Authorization: Bearer ${displayKey}" \\
   -H "Accept: application/json" \\
   "${origin}/api/v1/numbers?per_page=10"
 
-# Fetch latest OTP messages for a number
+# Fetch latest OTP messages for a number (with or without '+' prefix)
 curl -H "Authorization: Bearer ${displayKey}" \\
   -H "Accept: application/json" \\
-  "${origin}/api/v1/messages?number=258840000001&per_page=5"
+  "${origin}/api/v1/messages?number=258840000001&otp_only=1&per_page=5"
 
 # Fetch statistics & account usage
 curl -H "Authorization: Bearer ${displayKey}" \\
@@ -77,7 +77,7 @@ const API_KEY = process.env.SMS_PANEL_API_KEY;
 
 async function getOtps(number) {
   const res = await fetch(
-    \`\${API_BASE}/messages?number=\${encodeURIComponent(number)}&per_page=5\`,
+    \`\${API_BASE}/messages?number=\${encodeURIComponent(number)}&otp_only=1&per_page=5\`,
     {
       headers: {
         Authorization: \`Bearer \${API_KEY}\`,
@@ -247,8 +247,8 @@ print(numbers, messages)`,
             {
               method: "GET",
               path: "/api/v1/messages",
-              desc: "Returns newest-first SMS messages with extracted otp_code. Filter by number, source, or YYYY-MM-DD dates.",
-              query: "?number=&source=&start_date=&end_date=&per_page=20",
+              desc: "Returns newest-first SMS messages with extracted otp_code. Filter by number (with or without +), otp_only=1, source, or YYYY-MM-DD dates.",
+              query: "?number=&otp_only=1&source=&start_date=&end_date=&per_page=20",
             },
             {
               method: "GET",

@@ -107,7 +107,11 @@ export function MessagesTab({
     if (liveMessages.length === 0 || page !== 1) return;
     const latest = liveMessages[0];
     if (seenLiveIdsRef.current.has(latest.id)) return;
-    if (initialNumberFilter && latest.number !== initialNumberFilter) return;
+    if (initialNumberFilter) {
+      const a = latest.number.replace(/\D/g, "");
+      const b = initialNumberFilter.replace(/\D/g, "");
+      if (latest.number !== initialNumberFilter && (b.length < 3 || a !== b)) return;
+    }
     if (source !== "all" && latest.source.toLowerCase() !== source.toLowerCase()) return;
     if (msgType !== "all" && (latest.type || "a2p").toLowerCase() !== msgType.toLowerCase()) return;
     if (msgStatus !== "all" && (latest.status || "delivered").toLowerCase() !== msgStatus.toLowerCase()) return;

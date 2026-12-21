@@ -110,6 +110,7 @@ export function AdminTab({
   const [defaultOtpCostInput, setDefaultOtpCostInput] = useState("0");
   const [chargeOnApiRead, setChargeOnApiRead] = useState(false);
   const [minBalanceEnabled, setMinBalanceEnabled] = useState(true);
+  const [allowUserDashboardOtpView, setAllowUserDashboardOtpView] = useState(false);
   const [paymentInstructionsInput, setPaymentInstructionsInput] = useState("");
   const [savingBilling, setSavingBilling] = useState(false);
 
@@ -194,6 +195,7 @@ export function AdminTab({
       setDefaultOtpCostInput(String(res.settings.defaultOtpCostUsd));
       setChargeOnApiRead(res.settings.chargeOnApiMessageRead);
       setMinBalanceEnabled(res.settings.minimumBalanceEnabled);
+      setAllowUserDashboardOtpView(Boolean(res.settings.allowUserDashboardOtpView));
       setPaymentInstructionsInput(res.settings.paymentInstructions);
     } catch (err) {
       setNotice({
@@ -495,6 +497,7 @@ export function AdminTab({
             defaultOtpCostUsd: Number(defaultOtpCostInput) || 0,
             chargeOnApiMessageRead: chargeOnApiRead,
             minimumBalanceEnabled: minBalanceEnabled,
+            allowUserDashboardOtpView,
             paymentInstructions: paymentInstructionsInput,
           }),
         }
@@ -1049,6 +1052,16 @@ export function AdminTab({
                   className="h-4 w-4 rounded border-[#1E2A45] bg-[#090D16] accent-blue-500"
                 />
                 <span>Block API OTP reads (HTTP 402) if balance is insufficient</span>
+              </label>
+
+              <label className="flex items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={allowUserDashboardOtpView}
+                  onChange={(e) => setAllowUserDashboardOtpView(e.target.checked)}
+                  className="h-4 w-4 rounded border-[#1E2A45] bg-[#090D16] accent-violet-500"
+                />
+                <span>Allow users to view OTPs inside dashboard inbox (off = API only)</span>
               </label>
 
               <div>
