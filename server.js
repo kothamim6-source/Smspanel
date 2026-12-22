@@ -4234,9 +4234,25 @@ app.post(
   }
 );
 app.get("/api/health", (_req, res) => {
+  const resolved = resolveFrontendDist();
+  let frontendAssetsCount = 0;
+  if (resolved.exists) {
+    try {
+      const assetsDir = path.join(resolved.distDir, "assets");
+      if (fs.existsSync(assetsDir)) {
+        frontendAssetsCount = fs.readdirSync(assetsDir).length;
+      }
+    } catch {
+      frontendAssetsCount = 0;
+    }
+  }
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
   res.json({
     status: "ok",
-    frontendBuilt: resolveFrontendDist().exists,
+    frontendBuilt: resolved.exists,
+    frontendAssetsCount,
+    nodeVersion: process.version,
     uptimeSeconds: Math.round(process.uptime())
   });
 });
@@ -4311,6 +4327,10 @@ async function startServer() {
     }
     const staticHandlers = /* @__PURE__ */ new Map();
     app.use((req, res, next) => {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        next();
+        return;
+      }
       if (req.path === "/api" || req.path.startsWith("/api/")) {
         next();
         return;
@@ -4322,16 +4342,29 @@ async function startServer() {
       }
       let handler = staticHandlers.get(resolved.distDir);
       if (!handler) {
-        handler = express.static(resolved.distDir, { index: "index.html" });
+        handler = express.static(resolved.distDir, {
+          index: "index.html",
+          setHeaders: (staticRes, filePath) => {
+            if (filePath.endsWith(".html")) {
+              staticRes.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+              staticRes.setHeader("Pragma", "no-cache");
+            } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+              staticRes.setHeader("Cache-Control", "public, max-age=604800, immutable");
+            }
+          }
+        });
         staticHandlers.set(resolved.distDir, handler);
       }
       handler(req, res, next);
     });
     app.get("/assets/*", (_req, res) => {
+      res.setHeader("Cache-Control", "no-store");
       res.status(404).send("Asset not found");
     });
     app.get("*", (req, res) => {
       const resolved = resolveFrontendDist();
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      res.setHeader("Pragma", "no-cache");
       if (resolved.exists) {
         res.sendFile(resolved.indexHtmlPath, (err) => {
           if (err && !res.headersSent) {
