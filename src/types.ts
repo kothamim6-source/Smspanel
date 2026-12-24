@@ -188,7 +188,7 @@ export interface WebhookLogEntry {
 export interface SetupStatus {
   adminClaimRequired: boolean;
   envAdminConfigured: boolean;
-  ivasmsConfigured: boolean;
+  ivasmsConfigured?: boolean;
 }
 
 export interface BillingSettings {

@@ -1535,13 +1535,12 @@ function broadcastEvent(event: string, data: unknown, adminOnly = false): void {
     if (adminOnly && user.role !== "admin") continue;
     if (event === "activity" && data && typeof data === "object") {
       const act = data as ActivityEvent;
-      if (
-        user.role !== "admin" &&
-        user.allocationMode === "restricted" &&
-        act.number &&
-        !canUserAccessNumber(user, act.number, "")
-      ) {
-        continue;
+      if (user.role !== "admin") {
+        // Non-admin users must only receive live OTP activity for their own assigned numbers
+        // (never system, IVASMS sync, webhook, or other users' events).
+        if (act.type !== "otp" || !act.number || !canUserAccessNumber(user, act.number, "")) {
+          continue;
+        }
       }
     }
     const payload =
@@ -1728,11 +1727,11 @@ function buildOverviewData(forUser?: StoredUser) {
   const { source } = getEffectiveIvasmsApiKey();
 
   return {
-    connected: source !== "none",
-    apiSource: source,
-    lastSyncAt: store.ivasmsSettings.lastSyncAt,
+    connected: isRestrictedUser ? true : source !== "none",
+    apiSource: isRestrictedUser ? "none" : source,
+    lastSyncAt: isRestrictedUser ? null : store.ivasmsSettings.lastSyncAt,
     rateLimitCooldownUntil:
-      store.ivasmsSettings.cooldownUntil > now
+      !isRestrictedUser && store.ivasmsSettings.cooldownUntil > now
         ? new Date(store.ivasmsSettings.cooldownUntil).toISOString()
         : null,
     summary: {
@@ -1744,16 +1743,21 @@ function buildOverviewData(forUser?: StoredUser) {
         : store.users.reduce((a, u) => a + u.lifetimeRequests, 0),
       requests24h,
       activeUsers: isRestrictedUser ? 1 : store.users.filter((u) => !u.banned).length,
-      earningsUsd: Number(
-        (isRestrictedUser ? earningsSum : Math.max(earningsSum, store.dailyEarningsUsd)).toFixed(4)
-      ),
+      earningsUsd: isRestrictedUser
+        ? 0
+        : Number(Math.max(earningsSum, store.dailyEarningsUsd).toFixed(4)),
     },
     traffic,
     topSources,
     topNumbers,
     recentActivity: (isRestrictedUser
       ? store.activity
-          .filter((a) => !a.number || canUserAccessNumber(forUser!, a.number, ""))
+          .filter(
+            (a) =>
+              a.type === "otp" &&
+              Boolean(a.number) &&
+              canUserAccessNumber(forUser!, a.number!, "")
+          )
           .slice(0, 25)
       : store.activity.slice(0, 25)
     ).map((a) => redactActivityForUser(a, forUser)),
@@ -2172,16 +2176,17 @@ function buildReportsData(forUser: StoredUser) {
       const upstreamValueUsd = roundMoney(stats.upstreamValueUsd);
       const projectedSellUsd = roundMoney(stats.otpCount * sellPricePerOtpUsd);
       const projectedProfitUsd = roundMoney(projectedSellUsd - upstreamValueUsd);
+      const isAdminReport = forUser.role === "admin";
       return {
         rangeName,
         numberCount: stats.numberSet.size,
         messageCount: stats.messageCount,
         otpCount: stats.otpCount,
-        avgUpstreamRate,
-        sellPricePerOtpUsd,
-        upstreamValueUsd,
-        projectedSellUsd,
-        projectedProfitUsd,
+        avgUpstreamRate: isAdminReport ? avgUpstreamRate : 0,
+        sellPricePerOtpUsd: isAdminReport ? sellPricePerOtpUsd : 0,
+        upstreamValueUsd: isAdminReport ? upstreamValueUsd : 0,
+        projectedSellUsd: isAdminReport ? projectedSellUsd : 0,
+        projectedProfitUsd: isAdminReport ? projectedProfitUsd : 0,
       };
     })
     .sort((a, b) => b.messageCount - a.messageCount || b.numberCount - a.numberCount);
@@ -2499,7 +2504,6 @@ app.get("/api/auth/setup-status", (_req: Request, res: Response) => {
   res.json({
     adminClaimRequired: !hasAdmin && !isEnvAdminConfigured(),
     envAdminConfigured: isEnvAdminConfigured(),
-    ivasmsConfigured: getEffectiveIvasmsApiKey().source !== "none",
   });
 });
 

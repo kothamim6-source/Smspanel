@@ -314,8 +314,8 @@ export function MessagesTab({
                     colSpan={6}
                     className="py-14 px-4 text-center text-slate-500"
                   >
-                    No messages found. Once IVASMS webhooks or polls deliver SMS
-                    traffic, verification codes appear here automatically.
+                    No messages found yet. Incoming verification codes for your
+                    assigned numbers will appear here automatically.
                   </td>
                 </tr>
               ) : (
@@ -329,9 +329,6 @@ export function MessagesTab({
                     </td>
                     <td className="py-3 px-4 text-slate-100 font-medium whitespace-nowrap">
                       {m.source}
-                      <span className="text-slate-500 font-normal ml-1.5">
-                        · {m.via === "webhook" ? "Webhook" : "Poll"}
-                      </span>
                     </td>
                     <td className="py-3 px-4 font-mono text-blue-300 tabular-nums whitespace-nowrap">
                       {m.number}

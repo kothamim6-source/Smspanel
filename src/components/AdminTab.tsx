@@ -46,7 +46,7 @@ export type AdminSubTab =
   | "billing"
   | "apilogs"
   | "retention"
-  | "ivasms"
+  | "provider"
   | "webhooks"
   | "support"
   | "backup";
@@ -271,7 +271,7 @@ export function AdminTab({
     if (subTab === "users") loadUsers();
     if (subTab === "billing") loadBilling();
     if (subTab === "retention") loadRetention();
-    if (subTab === "ivasms") {
+    if (subTab === "provider") {
       loadConfig();
       loadTelegramStatus();
     }
@@ -734,7 +734,7 @@ export function AdminTab({
             { id: "billing" as AdminSubTab, label: "Billing & Deposits", icon: Wallet },
             { id: "apilogs" as AdminSubTab, label: "API Logs", icon: ScrollText },
             { id: "retention" as AdminSubTab, label: "Retention & Expiry", icon: Clock },
-            { id: "ivasms" as AdminSubTab, label: "IVASMS API", icon: SlidersHorizontal },
+            { id: "provider" as AdminSubTab, label: "IVASMS API", icon: SlidersHorizontal },
             { id: "webhooks" as AdminSubTab, label: "Webhook Logs", icon: Webhook },
             { id: "support" as AdminSubTab, label: "Notices & Tickets", icon: LifeBuoy },
             { id: "backup" as AdminSubTab, label: "Backup & Restore", icon: HardDrive },
@@ -1425,7 +1425,7 @@ export function AdminTab({
       )}
 
       {/* ---------------- IVASMS API SUB-TAB ---------------- */}
-      {subTab === "ivasms" && (
+      {subTab === "provider" && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <form
             onSubmit={handleSaveConfig}

@@ -91,39 +91,35 @@ export function OverviewTab({
         </div>
       )}
 
-      {/* Configuration notice when IVASMS API is not yet set */}
-      {data && !data.connected && (
+      {/* Configuration notice when gateway API is not yet set (admin only) */}
+      {isAdmin && data && !data.connected && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl bg-[#0F1629] border border-[#2B3B63] p-5">
           <div>
             <h2 className="text-sm font-semibold text-white">
-              Connect your IVASMS API key to start receiving live OTPs
+              Connect your SMS provider API key to start receiving live OTPs
             </h2>
             <p className="text-xs text-slate-400 mt-1">
-              {isAdmin
-                ? "Add your Bearer API key and webhook signing secret in Admin → IVASMS API, or configure IVASMS_API_KEY in server Secrets."
-                : "The upstream SMS gateway is not connected yet. Please check back shortly."}
+              Add your Bearer API key and webhook signing secret in Admin Panel → Provider API, or configure it in server environment variables.
             </p>
           </div>
-          {isAdmin && (
-            <button
-              type="button"
-              onClick={onGoToAdminApi}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium text-white bg-gradient-to-r from-blue-600 to-violet-600 hover:from-blue-500 hover:to-violet-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <span>Configure API</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onGoToAdminApi}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-medium text-white bg-gradient-to-r from-blue-600 to-violet-600 hover:from-blue-500 hover:to-violet-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <span>Configure API</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
-      {data?.rateLimitCooldownUntil && (
+      {isAdmin && data?.rateLimitCooldownUntil && (
         <div className="rounded-xl bg-amber-950/30 border border-amber-800/60 px-4 py-3 text-xs text-amber-200">
-          Upstream IVASMS rate limit cooldown active until{" "}
+          Provider API rate limit cooldown active until{" "}
           <span className="font-mono tabular-nums">
             {new Date(data.rateLimitCooldownUntil).toLocaleTimeString()}
           </span>
-          . Polling will resume automatically.
+          . Automatic sync will resume shortly.
         </div>
       )}
 
@@ -316,8 +312,9 @@ export function OverviewTab({
             ) : (
               <div className="py-12 text-center">
                 <p className="text-xs text-slate-500">
-                  No activity recorded yet. Incoming OTPs, webhooks, and API
-                  calls will stream here in real time.
+                  {isAdmin
+                    ? "No activity recorded yet. Incoming OTPs, webhooks, and API calls will stream here in real time."
+                    : "No activity recorded yet. Incoming OTPs for your assigned numbers will stream here in real time."}
                 </p>
               </div>
             )}

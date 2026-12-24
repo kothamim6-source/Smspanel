@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, lazy, Suspense } from "react";
 import {
   Activity,
   MessageSquare,
@@ -30,12 +30,18 @@ import { MessagesTab } from "./components/MessagesTab";
 import { NumbersTab } from "./components/NumbersTab";
 import { NumberRequestsTab } from "./components/NumberRequestsTab";
 import { ApiDocsTab } from "./components/ApiDocsTab";
-import { BillingTab } from "./components/BillingTab";
-import { AdminTab, type AdminSubTab } from "./components/AdminTab";
-import ReportsTab from "./components/ReportsTab";
+import type { AdminSubTab } from "./components/AdminTab";
 import AlertsTab from "./components/AlertsTab";
 import ResellerTab from "./components/ResellerTab";
 import SupportTab from "./components/SupportTab";
+
+const BillingTab = lazy(() =>
+  import("./components/BillingTab").then((m) => ({ default: m.BillingTab }))
+);
+const AdminTab = lazy(() =>
+  import("./components/AdminTab").then((m) => ({ default: m.AdminTab }))
+);
+const ReportsTab = lazy(() => import("./components/ReportsTab"));
 
 type ActiveTab =
   | "overview"
@@ -84,7 +90,6 @@ export default function App() {
         setSetupStatus({
           adminClaimRequired: false,
           envAdminConfigured: false,
-          ivasmsConfigured: false,
         })
       );
   }, []);
@@ -213,7 +218,7 @@ export default function App() {
   }
 
   function handleGoToAdminApi() {
-    setAdminSubTab("ivasms");
+    setAdminSubTab("provider");
     setActiveTab("admin");
   }
 
@@ -259,7 +264,7 @@ export default function App() {
     { id: "messages", label: "OTP Inbox", icon: MessageSquare },
     { id: "numbers", label: "My Numbers", icon: Phone },
     { id: "api", label: "API Access", icon: Code2 },
-    { id: "reports", label: "Reports & Ranges", icon: BarChart3 },
+    { id: "reports", label: "Reports & Pricing", icon: BarChart3, adminOnly: true },
     { id: "billing", label: "Billing", icon: Wallet, adminOnly: true },
     { id: "reseller", label: "Reseller", icon: Network, resellerOnly: true },
     { id: "alerts", label: "Alerts & 2FA", icon: Bell },
@@ -494,12 +499,16 @@ export default function App() {
             />
           )}
 
-          {activeTab === "reports" && <ReportsTab />}
+          {activeTab === "reports" && user.role === "admin" && (
+            <Suspense fallback={<div className="py-12 text-center text-xs text-slate-400">Loading reports...</div>}>
+              <ReportsTab />
+            </Suspense>
+          )}
 
           {activeTab === "billing" && user.role === "admin" && (
-            <BillingTab
-              onUserUpdated={setUser}
-            />
+            <Suspense fallback={<div className="py-12 text-center text-xs text-slate-400">Loading billing...</div>}>
+              <BillingTab onUserUpdated={setUser} />
+            </Suspense>
           )}
 
           {activeTab === "reseller" && (user.isReseller || user.role === "admin") && (
@@ -524,11 +533,13 @@ export default function App() {
           )}
 
           {activeTab === "admin" && user.role === "admin" && (
-            <AdminTab
-              currentUserId={user.id}
-              initialSubTab={adminSubTab}
-              onSyncComplete={loadOverview}
-            />
+            <Suspense fallback={<div className="py-12 text-center text-xs text-slate-400">Loading admin console...</div>}>
+              <AdminTab
+                currentUserId={user.id}
+                initialSubTab={adminSubTab}
+                onSyncComplete={loadOverview}
+              />
+            </Suspense>
           )}
         </main>
       </div>
