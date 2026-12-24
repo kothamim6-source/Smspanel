@@ -39,6 +39,38 @@ export interface NumberRecord {
   a2p_rate: number;
   currency: string;
   assigned_at: string;
+  otp_count?: number;
+  last_otp_at?: string | null;
+}
+
+export interface HotRangeItem {
+  rangeName: string;
+  numberCount: number;
+  unassignedCount: number;
+  messages1h: number;
+  messages24h: number;
+  otps24h: number;
+  topSources: string[];
+  lastMessageAt: string | null;
+}
+
+export interface NumberRequest {
+  id: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  rangeName: string;
+  requestedCount: number;
+  approvedCount: number;
+  assignedNumbers: string[];
+  serviceNote: string;
+  status: "pending" | "approved" | "rejected";
+  adminNote: string;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+  totalInRange?: number;
+  availableCount?: number;
 }
 
 export interface MessageRecord {
@@ -102,6 +134,8 @@ export interface OverviewResponse {
   topSources: { source: string; count: number }[];
   topNumbers: { number: string; range_name: string; count: number }[];
   recentActivity: ActivityEvent[];
+  hotRanges?: HotRangeItem[];
+  pendingNumberRequestsCount?: number;
   announcements?: AnnouncementItem[];
   access?: {
     allowUserDashboardOtpView: boolean;

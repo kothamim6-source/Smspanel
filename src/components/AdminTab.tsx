@@ -22,6 +22,7 @@ import {
   LifeBuoy,
   Bell,
   HardDrive,
+  Phone,
 } from "lucide-react";
 import { apiRequest, formatDateTime, formatRelativeTime } from "../api";
 import type {
@@ -37,8 +38,10 @@ import type {
 import { ApiLogsPanel } from "./ApiLogsPanel";
 import { AdminSupportPanel } from "./AdminSupportPanel";
 import { AdminBackupPanel } from "./AdminBackupPanel";
+import { AdminNumberRequestsPanel } from "./AdminNumberRequestsPanel";
 
 export type AdminSubTab =
+  | "requests"
   | "users"
   | "billing"
   | "apilogs"
@@ -109,8 +112,8 @@ export function AdminTab({
   const [transactions, setTransactions] = useState<BillingTransaction[]>([]);
   const [defaultOtpCostInput, setDefaultOtpCostInput] = useState("0");
   const [chargeOnApiRead, setChargeOnApiRead] = useState(false);
-  const [minBalanceEnabled, setMinBalanceEnabled] = useState(true);
-  const [allowUserDashboardOtpView, setAllowUserDashboardOtpView] = useState(false);
+  const [minBalanceEnabled, setMinBalanceEnabled] = useState(false);
+  const [allowUserDashboardOtpView, setAllowUserDashboardOtpView] = useState(true);
   const [paymentInstructionsInput, setPaymentInstructionsInput] = useState("");
   const [savingBilling, setSavingBilling] = useState(false);
 
@@ -285,7 +288,7 @@ export function AdminTab({
     setFormRateLimit("30");
     setFormCustomCost("");
     setFormNotes("");
-    setFormAllocMode("all");
+    setFormAllocMode("restricted");
     setFormAllowedRanges([]);
     setFormRangeInput("");
     setFormAllowedNumbersText("");
@@ -726,6 +729,7 @@ export function AdminTab({
       <div className="overflow-x-auto pb-1">
         <div className="inline-flex items-center gap-1 p-1 bg-[#0F1629] border border-[#1E2A45] rounded-lg">
           {[
+            { id: "requests" as AdminSubTab, label: "Number Requests", icon: Phone },
             { id: "users" as AdminSubTab, label: "Users & Allocation", icon: Users },
             { id: "billing" as AdminSubTab, label: "Billing & Deposits", icon: Wallet },
             { id: "apilogs" as AdminSubTab, label: "API Logs", icon: ScrollText },
@@ -814,6 +818,16 @@ export function AdminTab({
             </button>
           </div>
         </div>
+      )}
+
+      {/* ---------------- NUMBER REQUESTS SUB-TAB ---------------- */}
+      {subTab === "requests" && (
+        <AdminNumberRequestsPanel
+          onUpdated={() => {
+            void loadUsers();
+            onSyncComplete();
+          }}
+        />
       )}
 
       {/* ---------------- USERS & ALLOCATION SUB-TAB ---------------- */}

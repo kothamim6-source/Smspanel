@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   AreaChart,
   Area,
@@ -7,7 +8,7 @@ import {
   ResponsiveContainer,
   CartesianGrid,
 } from "recharts";
-import { ArrowRight, RefreshCw, Megaphone } from "lucide-react";
+import { ArrowRight, RefreshCw, Megaphone, Flame, Copy, Check, Send } from "lucide-react";
 import { formatRelativeTime } from "../api";
 import type { OverviewResponse } from "../types";
 
@@ -19,6 +20,7 @@ interface OverviewTabProps {
   onRefresh: () => void;
   onGoToAdminApi: () => void;
   onFilterNumber: (num: string) => void;
+  onRequestRange?: (rangeName: string) => void;
 }
 
 export function OverviewTab({
@@ -29,7 +31,19 @@ export function OverviewTab({
   onRefresh,
   onGoToAdminApi,
   onFilterNumber,
+  onRequestRange,
 }: OverviewTabProps) {
+  const [copiedRange, setCopiedRange] = useState<string | null>(null);
+
+  async function copyRange(rangeName: string) {
+    try {
+      await navigator.clipboard.writeText(rangeName);
+      setCopiedRange(rangeName);
+      setTimeout(() => setCopiedRange((c) => (c === rangeName ? null : c)), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  }
   if (loading && !overview) {
     return (
       <div className="space-y-6">
@@ -158,15 +172,12 @@ export function OverviewTab({
             </>
           ) : (
             <>
-              <p className="text-xs text-slate-400">Wallet Balance</p>
+              <p className="text-xs text-slate-400">Pending Requests</p>
               <p className="mt-2 text-2xl font-semibold text-white font-mono tabular-nums">
-                ${(data?.billing?.balanceUsd ?? 0).toFixed(4)}
+                {data?.pendingNumberRequestsCount ?? 0}
               </p>
-              <p className="mt-1.5 text-xs text-slate-500 font-mono tabular-nums">
-                ${(data?.billing?.effectiveOtpCostUsd ?? 0).toFixed(4)} / OTP
-                {data?.allocation?.mode === "restricted"
-                  ? ` · ${data.allocation.allowedRanges.length} ranges`
-                  : ""}
+              <p className="mt-1.5 text-xs text-slate-500">
+                {data?.hotRanges?.length ?? 0} active ranges · Free approval
               </p>
             </>
           )}
@@ -313,6 +324,108 @@ export function OverviewTab({
           </div>
         </section>
       </div>
+
+      {/* Active Working Ranges (Hot Ranges) */}
+      <section className="rounded-xl bg-[#0F1629] border border-[#1E2A45] overflow-hidden">
+        <div className="px-6 py-4 border-b border-[#1E2A45] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Flame className="h-4 w-4 text-amber-400 shrink-0" />
+            <div>
+              <h2 className="text-sm font-semibold text-white">Active Working Ranges</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Copy any busy range and request numbers from admin — OTP codes stay strictly private per account.
+              </p>
+            </div>
+          </div>
+          {onRequestRange && (
+            <button
+              type="button"
+              onClick={() => onRequestRange("")}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-violet-600 hover:from-blue-500 hover:to-violet-500 px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span>Request Numbers</span>
+            </button>
+          )}
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-[#1E2A45] text-xs font-medium text-slate-400">
+                <th className="py-3 px-6">Range</th>
+                <th className="py-3 px-4 text-right whitespace-nowrap">1h / 24h Traffic</th>
+                <th className="py-3 px-4 text-right whitespace-nowrap">Free</th>
+                <th className="py-3 px-4">Top Services</th>
+                <th className="py-3 px-6 text-right whitespace-nowrap">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#18233D] text-xs">
+              {data?.hotRanges && data.hotRanges.length > 0 ? (
+                data.hotRanges.slice(0, 8).map((r) => (
+                  <tr key={r.rangeName} className="hover:bg-[#141E36]/60 transition-colors">
+                    <td className="py-3 px-6 font-medium text-white whitespace-nowrap">
+                      {r.rangeName}
+                      {r.lastMessageAt && (
+                        <p className="text-[11px] text-slate-500 font-normal">
+                          Active {formatRelativeTime(r.lastMessageAt)}
+                        </p>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                      <span className="text-emerald-300">{r.messages1h}</span>
+                      <span className="text-slate-600 mx-1">/</span>
+                      <span className="text-slate-300">{r.messages24h}</span>
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-blue-300 tabular-nums whitespace-nowrap">
+                      {r.unassignedCount}
+                    </td>
+                    <td className="py-3 px-4 text-slate-400">
+                      {r.topSources.length > 0 ? r.topSources.join(", ") : "—"}
+                    </td>
+                    <td className="py-3 px-6 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => copyRange(r.rangeName)}
+                          className="inline-flex items-center gap-1 text-slate-300 hover:text-white cursor-pointer"
+                        >
+                          {copiedRange === r.rangeName ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              <span className="text-emerald-300">Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" />
+                              <span>Copy</span>
+                            </>
+                          )}
+                        </button>
+                        {onRequestRange && (
+                          <button
+                            type="button"
+                            onClick={() => onRequestRange(r.rangeName)}
+                            className="inline-flex items-center gap-1 text-violet-300 hover:text-white cursor-pointer"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            <span>Request</span>
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              ) : (
+                <tr>
+                  <td colSpan={5} className="py-8 px-6 text-center text-slate-500">
+                    No active working ranges detected yet. Ranges will appear here as live traffic flows in.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       {/* Bottom Top Numbers + Top Sources */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

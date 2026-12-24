@@ -255,6 +255,34 @@ interface SupportTicket {
   replies: TicketReply[];
 }
 
+interface NumberRequest {
+  id: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  rangeName: string;
+  requestedCount: number;
+  approvedCount: number;
+  assignedNumbers: string[];
+  serviceNote: string;
+  status: "pending" | "approved" | "rejected";
+  adminNote: string;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+}
+
+interface HotRangeItem {
+  rangeName: string;
+  numberCount: number;
+  unassignedCount: number;
+  messages1h: number;
+  messages24h: number;
+  otps24h: number;
+  topSources: string[];
+  lastMessageAt: string | null;
+}
+
 interface StoreData {
   users: StoredUser[];
   numbers: NumberRecord[];
@@ -264,6 +292,7 @@ interface StoreData {
   billingSettings: BillingSettings;
   billingTransactions: BillingTransaction[];
   depositRequests: DepositRequest[];
+  numberRequests: NumberRequest[];
   retentionSettings: RetentionSettings;
   activity: ActivityEvent[];
   webhookLogs: WebhookLogEntry[];
@@ -517,12 +546,13 @@ function defaultStore(): StoreData {
     billingSettings: {
       defaultOtpCostUsd: 0,
       chargeOnApiMessageRead: false,
-      minimumBalanceEnabled: true,
-      allowUserDashboardOtpView: false,
+      minimumBalanceEnabled: false,
+      allowUserDashboardOtpView: true,
       paymentInstructions: "Submit your deposit amount and transaction reference. Your balance will be credited once verified.",
     },
     billingTransactions: [],
     depositRequests: [],
+    numberRequests: [],
     retentionSettings: {
       autoCleanupEnabled: false,
       otpExpiryMinutes: 1440,
@@ -640,6 +670,7 @@ function loadStore(): StoreData {
       },
       billingTransactions: Array.isArray(parsed.billingTransactions) ? parsed.billingTransactions : [],
       depositRequests: Array.isArray(parsed.depositRequests) ? parsed.depositRequests : [],
+      numberRequests: Array.isArray(parsed.numberRequests) ? parsed.numberRequests : [],
       retentionSettings: {
         ...base.retentionSettings,
         ...(parsed.retentionSettings || {}),
@@ -1357,6 +1388,137 @@ function runAutoExpiryCleanup(force = false): { purgedMessages: number; purgedLo
   return { purgedMessages, purgedLogs };
 }
 
+interface OtpWaiter {
+  userId: string;
+  numberFilter: string;
+  sourceFilter: string;
+  sinceMs: number;
+  resolve: (msg: MessageRecord | null) => void;
+}
+const otpWaiters = new Set<OtpWaiter>();
+
+function notifyOtpWaiters(record: MessageRecord): void {
+  if (!record.otpCode || otpWaiters.size === 0) return;
+  const recMs = Date.parse(record.received_at);
+  for (const waiter of Array.from(otpWaiters)) {
+    const user = store.users.find((u) => u.id === waiter.userId);
+    if (!user || user.banned) {
+      otpWaiters.delete(waiter);
+      waiter.resolve(null);
+      continue;
+    }
+    if (!canUserAccessNumber(user, record.number, record.range_name)) continue;
+    if (waiter.numberFilter && !matchesNumberFilter(record.number, waiter.numberFilter)) continue;
+    if (waiter.sourceFilter && record.source.toLowerCase() !== waiter.sourceFilter) continue;
+    if (waiter.sinceMs > 0 && !Number.isNaN(recMs) && recMs <= waiter.sinceMs) continue;
+    otpWaiters.delete(waiter);
+    waiter.resolve(record);
+  }
+}
+
+function getAssignedNumbersSet(excludeUserId?: string): Set<string> {
+  const assigned = new Set<string>();
+  for (const u of store.users) {
+    if (u.role === "admin" || u.allocationMode !== "restricted") continue;
+    if (excludeUserId && u.id === excludeUserId) continue;
+    for (const num of u.allowedNumbers) {
+      const digits = normalizeDigits(num);
+      if (digits) assigned.add(digits);
+    }
+  }
+  return assigned;
+}
+
+function buildHotRangesData(limit = 25): HotRangeItem[] {
+  const now = Date.now();
+  const cutoff1h = now - 60 * 60 * 1000;
+  const cutoff24h = now - 24 * 60 * 60 * 1000;
+  const assignedDigits = getAssignedNumbersSet();
+
+  const map = new Map<
+    string,
+    {
+      rangeName: string;
+      numbers: Set<string>;
+      unassigned: number;
+      messages1h: number;
+      messages24h: number;
+      otps24h: number;
+      sources: Map<string, number>;
+      lastMessageMs: number;
+    }
+  >();
+
+  const ensureEntry = (rawRange: string) => {
+    const clean = String(rawRange || "General").trim() || "General";
+    const key = clean.toLowerCase();
+    let entry = map.get(key);
+    if (!entry) {
+      entry = {
+        rangeName: clean,
+        numbers: new Set(),
+        unassigned: 0,
+        messages1h: 0,
+        messages24h: 0,
+        otps24h: 0,
+        sources: new Map(),
+        lastMessageMs: 0,
+      };
+      map.set(key, entry);
+    }
+    return entry;
+  };
+
+  for (const n of store.numbers) {
+    const entry = ensureEntry(n.range_name);
+    const digits = normalizeDigits(n.number) || n.number.trim();
+    if (!entry.numbers.has(digits)) {
+      entry.numbers.add(digits);
+      if (!assignedDigits.has(digits)) entry.unassigned += 1;
+    }
+  }
+
+  for (const m of store.messages) {
+    const entry = ensureEntry(m.range_name);
+    const ts = Date.parse(m.received_at);
+    if (!Number.isNaN(ts)) {
+      if (ts > entry.lastMessageMs) entry.lastMessageMs = ts;
+      if (ts >= cutoff24h) {
+        entry.messages24h += 1;
+        if (m.otpCode) entry.otps24h += 1;
+        if (m.source) {
+          entry.sources.set(m.source, (entry.sources.get(m.source) || 0) + 1);
+        }
+      }
+      if (ts >= cutoff1h) {
+        entry.messages1h += 1;
+      }
+    }
+  }
+
+  return Array.from(map.values())
+    .sort((a, b) => {
+      if (b.messages1h !== a.messages1h) return b.messages1h - a.messages1h;
+      if (b.messages24h !== a.messages24h) return b.messages24h - a.messages24h;
+      if (b.lastMessageMs !== a.lastMessageMs) return b.lastMessageMs - a.lastMessageMs;
+      return b.numbers.size - a.numbers.size;
+    })
+    .slice(0, Math.max(1, limit))
+    .map((entry) => ({
+      rangeName: entry.rangeName,
+      numberCount: entry.numbers.size,
+      unassignedCount: entry.unassigned,
+      messages1h: entry.messages1h,
+      messages24h: entry.messages24h,
+      otps24h: entry.otps24h,
+      topSources: Array.from(entry.sources.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([src]) => src),
+      lastMessageAt: entry.lastMessageMs > 0 ? new Date(entry.lastMessageMs).toISOString() : null,
+    }));
+}
+
 function broadcastEvent(event: string, data: unknown, adminOnly = false): void {
   const defaultPayload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const [id, client] of sseClients.entries()) {
@@ -1371,6 +1533,17 @@ function broadcastEvent(event: string, data: unknown, adminOnly = false): void {
       continue;
     }
     if (adminOnly && user.role !== "admin") continue;
+    if (event === "activity" && data && typeof data === "object") {
+      const act = data as ActivityEvent;
+      if (
+        user.role !== "admin" &&
+        user.allocationMode === "restricted" &&
+        act.number &&
+        !canUserAccessNumber(user, act.number, "")
+      ) {
+        continue;
+      }
+    }
     const payload =
       event === "activity" && data && typeof data === "object"
         ? `event: activity\ndata: ${JSON.stringify(redactActivityForUser(data as ActivityEvent, user))}\n\n`
@@ -1384,6 +1557,7 @@ function broadcastEvent(event: string, data: unknown, adminOnly = false): void {
 }
 
 function broadcastMessageEvent(record: MessageRecord): void {
+  notifyOtpWaiters(record);
   const serialized = serializeMessageForDashboard(record);
   const payload = `event: message\ndata: ${JSON.stringify(serialized)}\n\n`;
   for (const [id, client] of sseClients.entries()) {
@@ -1583,6 +1757,11 @@ function buildOverviewData(forUser?: StoredUser) {
           .slice(0, 25)
       : store.activity.slice(0, 25)
     ).map((a) => redactActivityForUser(a, forUser)),
+    hotRanges: buildHotRangesData(12),
+    pendingNumberRequestsCount:
+      forUser?.role === "admin"
+        ? store.numberRequests.filter((r) => r.status === "pending").length
+        : store.numberRequests.filter((r) => r.userId === forUser?.id && r.status === "pending").length,
     access: {
       allowUserDashboardOtpView: Boolean(store.billingSettings.allowUserDashboardOtpView),
     },
@@ -2071,11 +2250,14 @@ setInterval(() => {
 function extractBearer(req: Request): string {
   const header = req.headers.authorization || "";
   if (header.startsWith("Bearer ")) return header.slice(7).trim();
+  const xApiKey = req.headers["x-api-key"];
+  if (typeof xApiKey === "string" && xApiKey.trim()) return xApiKey.trim();
   return "";
 }
 
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const token = extractBearer(req);
+  const header = req.headers.authorization || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
   const session = verifySessionToken(token);
   if (!session) {
     res.status(401).json({ success: false, error: { code: "UNAUTHORIZED", message: "Sign in required." } });
@@ -2109,7 +2291,7 @@ function requireUserApiKey(req: Request, res: Response, next: NextFunction): voi
   if (!apiKey) {
     res.status(401).json({
       success: false,
-      error: { code: "MISSING_API_KEY", message: "Provide Authorization: Bearer <your_api_key>." },
+      error: { code: "MISSING_API_KEY", message: "Provide Authorization: Bearer <your_api_key> or X-API-Key header." },
     });
     return;
   }
@@ -2503,7 +2685,7 @@ app.post("/api/auth/register", (req: Request, res: Response) => {
     totalSpentUsd: 0,
     customOtpCostUsd: null,
     billedMessageIds: [],
-    allocationMode: "all",
+    allocationMode: "restricted",
     allowedRanges: [],
     allowedNumbers: [],
     isReseller: false,
@@ -3072,7 +3254,21 @@ app.get("/api/v1/numbers", requireUserApiKey, (req: Request, res: Response) => {
   const total = filtered.length;
   const lastPage = Math.max(1, Math.ceil(total / perPage));
   const safePage = Math.min(page, lastPage);
-  const data = filtered.slice((safePage - 1) * perPage, safePage * perPage);
+  const pageItems = filtered.slice((safePage - 1) * perPage, safePage * perPage);
+  const userMsgs = filterMessagesForUser(user, store.messages);
+  const data = pageItems.map((n) => {
+    const numDigits = normalizeDigits(n.number);
+    let otpCount = 0;
+    let lastOtpAt: string | null = null;
+    for (const m of userMsgs) {
+      if (!m.otpCode) continue;
+      if (m.number === n.number || (numDigits.length >= 3 && normalizeDigits(m.number) === numDigits)) {
+        otpCount += 1;
+        if (!lastOtpAt) lastOtpAt = m.received_at;
+      }
+    }
+    return { ...n, otp_count: otpCount, last_otp_at: lastOtpAt };
+  });
 
   recordUserApiUsage(user, "/api/v1/numbers", 200, 0);
   recordDetailedApiLog({ user, req, statusCode: 200, otpsReturned: 0, startedAtMs });
@@ -3087,6 +3283,378 @@ app.get("/api/v1/numbers", requireUserApiKey, (req: Request, res: Response) => {
     success: true,
     data,
     pagination: { current_page: safePage, per_page: perPage, total, last_page: lastPage },
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hot Ranges & Number Requests (Dashboard + Admin + Automation API)
+// ---------------------------------------------------------------------------
+
+function createNumberRequestRecord(
+  user: StoredUser,
+  rangeNameRaw: unknown,
+  countRaw: unknown,
+  serviceNoteRaw: unknown
+): { ok: true; request: NumberRequest } | { ok: false; status: number; code: string; message: string } {
+  const rangeName = String(rangeNameRaw || "").trim().slice(0, 100);
+  const requestedCount = Math.floor(Number(countRaw));
+  const serviceNote = String(serviceNoteRaw || "").trim().slice(0, 240);
+
+  if (rangeName.length < 2) {
+    return { ok: false, status: 400, code: "INVALID_RANGE", message: "Please enter a valid range name." };
+  }
+  if (!Number.isFinite(requestedCount) || requestedCount < 1 || requestedCount > 500) {
+    return { ok: false, status: 400, code: "INVALID_COUNT", message: "Requested quantity must be between 1 and 500." };
+  }
+  const pendingCount = store.numberRequests.filter(
+    (r) => r.userId === user.id && r.status === "pending"
+  ).length;
+  if (pendingCount >= 10) {
+    return {
+      ok: false,
+      status: 429,
+      code: "TOO_MANY_PENDING",
+      message: "You already have 10 pending number requests awaiting admin approval.",
+    };
+  }
+
+  const item: NumberRequest = {
+    id: `nreq_${crypto.randomUUID().slice(0, 10)}`,
+    userId: user.id,
+    username: user.username,
+    displayName: user.displayName,
+    rangeName,
+    requestedCount,
+    approvedCount: 0,
+    assignedNumbers: [],
+    serviceNote,
+    status: "pending",
+    adminNote: "",
+    reviewedBy: null,
+    reviewedAt: null,
+    createdAt: new Date().toISOString(),
+  };
+  store.numberRequests.unshift(item);
+  if (store.numberRequests.length > 1000) {
+    store.numberRequests = store.numberRequests.slice(0, 1000);
+  }
+  persistStoreImmediate();
+  broadcastOverviewToClients();
+  pushActivity({
+    type: "system",
+    title: "New number request",
+    detail: `${user.username} requested ${requestedCount} number(s) from "${rangeName}"`,
+  });
+  return { ok: true, request: item };
+}
+
+function getAvailableNumbersForRange(rangeName: string, targetUserId: string, excludeOthers = true): NumberRecord[] {
+  const targetLower = rangeName.trim().toLowerCase();
+  const targetUser = store.users.find((u) => u.id === targetUserId);
+  const alreadyOwned = new Set(
+    (targetUser?.allowedNumbers || []).map((n) => normalizeDigits(n)).filter(Boolean)
+  );
+  const otherAssigned = excludeOthers ? getAssignedNumbersSet(targetUserId) : new Set<string>();
+
+  return store.numbers.filter((n) => {
+    const rLower = (n.range_name || "").trim().toLowerCase();
+    if (!rLower || (rLower !== targetLower && !rLower.includes(targetLower))) return false;
+    const digits = normalizeDigits(n.number);
+    if (!digits) return false;
+    if (alreadyOwned.has(digits)) return false;
+    if (excludeOthers && otherAssigned.has(digits)) return false;
+    return true;
+  });
+}
+
+app.get("/api/dashboard/hot-ranges", requireAuth, (_req: Request, res: Response) => {
+  res.json({ success: true, ranges: buildHotRangesData(50) });
+});
+
+app.get("/api/dashboard/number-requests", requireAuth, (req: Request, res: Response) => {
+  const user = req.authUser!;
+  const mine = store.numberRequests.filter((r) => r.userId === user.id).slice(0, 100);
+  res.json({
+    success: true,
+    requests: mine,
+    assignedCount:
+      user.role === "admin" || user.allocationMode === "all"
+        ? store.numbers.length
+        : filterNumbersForUser(user, store.numbers).length,
+    allocationMode: user.allocationMode,
+  });
+});
+
+app.post("/api/dashboard/number-requests", requireAuth, (req: Request, res: Response) => {
+  const result = createNumberRequestRecord(
+    req.authUser!,
+    req.body?.rangeName,
+    req.body?.requestedCount,
+    req.body?.serviceNote
+  );
+  if (!result.ok) {
+    res.status(result.status).json({
+      success: false,
+      error: { code: result.code, message: result.message },
+    });
+    return;
+  }
+  res.status(201).json({ success: true, request: result.request });
+});
+
+app.get("/api/admin/number-requests", requireAdmin, (_req: Request, res: Response) => {
+  const enriched = store.numberRequests.slice(0, 300).map((r) => {
+    const targetLower = r.rangeName.trim().toLowerCase();
+    const totalInRange = store.numbers.filter((n) => {
+      const rl = (n.range_name || "").trim().toLowerCase();
+      return rl && (rl === targetLower || rl.includes(targetLower));
+    }).length;
+    const availableCount = getAvailableNumbersForRange(r.rangeName, r.userId, true).length;
+    return { ...r, totalInRange, availableCount };
+  });
+  res.json({
+    success: true,
+    requests: enriched,
+    pendingCount: store.numberRequests.filter((r) => r.status === "pending").length,
+  });
+});
+
+app.post("/api/admin/number-requests/:id/review", requireAdmin, (req: Request, res: Response) => {
+  const request = store.numberRequests.find((r) => r.id === req.params.id);
+  if (!request) {
+    res.status(404).json({ success: false, error: { code: "NOT_FOUND", message: "Number request not found." } });
+    return;
+  }
+  if (request.status !== "pending") {
+    res.status(409).json({ success: false, error: { code: "ALREADY_REVIEWED", message: "This request has already been reviewed." } });
+    return;
+  }
+
+  const action = req.body?.action === "reject" ? "reject" : "approve";
+  const adminNote = String(req.body?.adminNote || "").trim().slice(0, 240);
+  const targetUser = store.users.find((u) => u.id === request.userId);
+
+  if (action === "reject") {
+    request.status = "rejected";
+    request.adminNote = adminNote;
+    request.reviewedBy = req.authUser!.username;
+    request.reviewedAt = new Date().toISOString();
+    persistStoreImmediate();
+    broadcastOverviewToClients();
+    res.json({ success: true, request });
+    return;
+  }
+
+  if (!targetUser) {
+    res.status(404).json({ success: false, error: { code: "USER_NOT_FOUND", message: "Requesting user no longer exists." } });
+    return;
+  }
+
+  const excludeOthers = req.body?.excludeOthers !== false;
+  const manualNumbers: string[] = Array.isArray(req.body?.assignedNumbers)
+    ? Array.from(
+        new Set<string>(
+          req.body.assignedNumbers.map((n: unknown) => String(n || "").trim().slice(0, 32)).filter(Boolean)
+        )
+      ).slice(0, 500)
+    : [];
+
+  let picked: string[] = [];
+  if (manualNumbers.length > 0) {
+    picked = manualNumbers;
+    // Ensure manually entered numbers also exist in store.numbers so they show in /numbers & API
+    const existingDigits = new Set(store.numbers.map((n) => normalizeDigits(n.number)));
+    for (const num of picked) {
+      const digits = normalizeDigits(num);
+      if (digits && !existingDigits.has(digits)) {
+        store.numbers.unshift({
+          number: num,
+          range_name: request.rangeName,
+          a2p_rate: 0,
+          currency: "USD",
+          assigned_at: new Date().toISOString(),
+        });
+        existingDigits.add(digits);
+      }
+    }
+  } else {
+    const approvedCount = Math.min(500, Math.max(1, Math.floor(Number(req.body?.approvedCount) || request.requestedCount)));
+    const pool = getAvailableNumbersForRange(request.rangeName, targetUser.id, excludeOthers);
+    if (pool.length === 0) {
+      res.status(400).json({
+        success: false,
+        error: {
+          code: "NO_NUMBERS_AVAILABLE",
+          message: `No unassigned numbers available in "${request.rangeName}". Paste specific numbers manually or uncheck "Exclude numbers assigned to other users".`,
+        },
+      });
+      return;
+    }
+    picked = pool.slice(0, approvedCount).map((n) => n.number);
+  }
+
+  // Assign picked numbers strictly to this user
+  targetUser.allocationMode = "restricted";
+  const merged = new Set(targetUser.allowedNumbers);
+  for (const num of picked) merged.add(num);
+  targetUser.allowedNumbers = Array.from(merged).slice(0, 2000);
+
+  request.status = "approved";
+  request.approvedCount = picked.length;
+  request.assignedNumbers = picked;
+  request.adminNote = adminNote;
+  request.reviewedBy = req.authUser!.username;
+  request.reviewedAt = new Date().toISOString();
+
+  persistStoreImmediate();
+  broadcastOverviewToClients();
+  pushActivity({
+    type: "system",
+    title: "Number request approved",
+    detail: `Assigned ${picked.length} number(s) from "${request.rangeName}" to ${targetUser.username}`,
+  });
+
+  res.json({ success: true, request, user: toPublicUser(targetUser) });
+});
+
+// Automation-ready Hot Ranges API
+app.get("/api/v1/hot-ranges", requireUserApiKey, (req: Request, res: Response) => {
+  const startedAtMs = Date.now();
+  const user = req.authUser!;
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+  const ranges = buildHotRangesData(limit);
+  recordUserApiUsage(user, "/api/v1/hot-ranges", 200, 0);
+  recordDetailedApiLog({ user, req, statusCode: 200, otpsReturned: 0, startedAtMs });
+  res.json({ success: true, data: ranges });
+});
+
+// Automation-ready Number Requests API
+app.get("/api/v1/number-requests", requireUserApiKey, (req: Request, res: Response) => {
+  const startedAtMs = Date.now();
+  const user = req.authUser!;
+  const mine = store.numberRequests.filter((r) => r.userId === user.id).slice(0, 100);
+  recordUserApiUsage(user, "/api/v1/number-requests", 200, 0);
+  recordDetailedApiLog({ user, req, statusCode: 200, otpsReturned: 0, startedAtMs });
+  res.json({ success: true, data: mine });
+});
+
+app.post("/api/v1/number-requests", requireUserApiKey, (req: Request, res: Response) => {
+  const startedAtMs = Date.now();
+  const user = req.authUser!;
+  const result = createNumberRequestRecord(
+    user,
+    req.body?.range_name ?? req.body?.rangeName,
+    req.body?.count ?? req.body?.requestedCount,
+    req.body?.note ?? req.body?.serviceNote
+  );
+  if (!result.ok) {
+    recordUserApiUsage(user, "/api/v1/number-requests", result.status, 0);
+    recordDetailedApiLog({
+      user,
+      req,
+      statusCode: result.status,
+      otpsReturned: 0,
+      startedAtMs,
+      errorCode: result.code,
+    });
+    res.status(result.status).json({
+      success: false,
+      error: { code: result.code, message: result.message },
+    });
+    return;
+  }
+  recordUserApiUsage(user, "/api/v1/number-requests", 201, 0);
+  recordDetailedApiLog({ user, req, statusCode: 201, otpsReturned: 0, startedAtMs });
+  res.status(201).json({ success: true, data: result.request });
+});
+
+// Automation-ready OTP polling & long-poll endpoint (ideal for bots & scripts)
+app.get("/api/v1/otp", requireUserApiKey, async (req: Request, res: Response) => {
+  const startedAtMs = Date.now();
+  const user = req.authUser!;
+  const numberFilter = String(req.query.number || "").trim();
+  const sourceFilter = String(req.query.source || "").trim().toLowerCase();
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 10));
+  const waitSec = Math.min(25, Math.max(0, Number(req.query.wait) || 0));
+  const sinceRaw = String(req.query.since || "").trim();
+  let sinceMs = 0;
+  if (sinceRaw) {
+    sinceMs = /^\d+$/.test(sinceRaw) ? Number(sinceRaw) : Date.parse(sinceRaw);
+    if (Number.isNaN(sinceMs)) sinceMs = 0;
+  }
+
+  const findMatchingOtps = () =>
+    filterMessagesForUser(user, store.messages).filter((m) => {
+      if (!m.otpCode) return false;
+      if (numberFilter && !matchesNumberFilter(m.number, numberFilter)) return false;
+      if (sourceFilter && m.source.toLowerCase() !== sourceFilter) return false;
+      if (sinceMs > 0) {
+        const ts = Date.parse(m.received_at);
+        if (Number.isNaN(ts) || ts <= sinceMs) return false;
+      }
+      return true;
+    });
+
+  let matches = findMatchingOtps();
+
+  if (matches.length === 0 && waitSec > 0) {
+    const arrived = await new Promise<MessageRecord | null>((resolve) => {
+      let done = false;
+      const waiter: OtpWaiter = {
+        userId: user.id,
+        numberFilter,
+        sourceFilter,
+        sinceMs,
+        resolve: (msg) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve(msg);
+        },
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        otpWaiters.delete(waiter);
+        resolve(null);
+      }, waitSec * 1000);
+      req.on("close", () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        otpWaiters.delete(waiter);
+        resolve(null);
+      });
+      otpWaiters.add(waiter);
+    });
+    if (res.writableEnded || req.destroyed) return;
+    if (arrived) matches = [arrived];
+  }
+
+  const data = matches.slice(0, limit).map((m) => ({
+    id: m.id,
+    number: m.number,
+    otp_code: m.otpCode,
+    source: m.source,
+    range_name: m.range_name,
+    message: m.message,
+    received_at: m.received_at,
+  }));
+  const latest = data[0] || null;
+
+  recordUserApiUsage(user, "/api/v1/otp", 200, data.length);
+  recordDetailedApiLog({ user, req, statusCode: 200, otpsReturned: data.length, startedAtMs });
+
+  res.json({
+    success: true,
+    found: Boolean(latest),
+    otp_code: latest?.otp_code ?? null,
+    number: latest?.number ?? (numberFilter || null),
+    source: latest?.source ?? null,
+    message: latest?.message ?? null,
+    received_at: latest?.received_at ?? null,
+    count: data.length,
+    data,
   });
 });
 
@@ -3332,7 +3900,7 @@ app.post("/api/admin/users", requireAdmin, (req: Request, res: Response) => {
     totalSpentUsd: 0,
     customOtpCostUsd: null,
     billedMessageIds: [],
-    allocationMode: "all",
+    allocationMode: role === "admin" ? "all" : req.body?.allocationMode === "all" ? "all" : "restricted",
     allowedRanges: [],
     allowedNumbers: [],
     isReseller: Boolean(req.body?.isReseller),
@@ -4743,6 +5311,7 @@ app.get("/api/admin/backup/export", requireAdmin, (req: Request, res: Response) 
           billingSettings: store.billingSettings,
           billingTransactions: store.billingTransactions,
           depositRequests: store.depositRequests,
+          numberRequests: store.numberRequests,
           retentionSettings: store.retentionSettings,
           activity: store.activity,
           webhookLogs: store.webhookLogs,
@@ -4962,6 +5531,9 @@ app.post(
         store.tickets = (rawData.tickets as SupportTicket[]).slice(0, 500);
         ticketsAdded = store.tickets.length;
       }
+      if (Array.isArray(rawData.numberRequests)) {
+        store.numberRequests = (rawData.numberRequests as NumberRequest[]).slice(0, 1000);
+      }
     } else {
       // MERGE mode
       for (const incoming of importedUsers) {
@@ -5084,6 +5656,17 @@ app.post(
         }
         store.tickets.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
         store.tickets = store.tickets.slice(0, 500);
+      }
+
+      if (Array.isArray(rawData.numberRequests)) {
+        const nrIds = new Set(store.numberRequests.map((r) => r.id));
+        for (const r of rawData.numberRequests as NumberRequest[]) {
+          if (!isPlainObject(r) || !r.id || nrIds.has(r.id)) continue;
+          store.numberRequests.push(r);
+          nrIds.add(r.id);
+        }
+        store.numberRequests.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+        store.numberRequests = store.numberRequests.slice(0, 1000);
       }
 
       if (Array.isArray(rawData.apiLogs)) {

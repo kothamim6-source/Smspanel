@@ -69,7 +69,7 @@ export function NumbersTab({
   }
 
   async function copyApiEndpoint(num: string) {
-    const url = `${window.location.origin}/api/v1/messages?number=${encodeURIComponent(num)}&otp_only=1&per_page=5`;
+    const url = `${window.location.origin}/api/v1/otp?number=${encodeURIComponent(num)}&wait=20`;
     try {
       await navigator.clipboard.writeText(url);
       setCopiedApiNum(num);
@@ -156,7 +156,7 @@ export function NumbersTab({
               <tr className="border-b border-[#1E2A45] text-xs font-medium text-slate-400">
                 <th className="py-3 px-4">Number</th>
                 <th className="py-3 px-4">Range</th>
-                <th className="py-3 px-4 text-right">A2P Rate</th>
+                <th className="py-3 px-4 text-right whitespace-nowrap">OTPs</th>
                 <th className="py-3 px-4 whitespace-nowrap">Assigned</th>
                 <th className="py-3 px-4 text-right">Actions</th>
               </tr>
@@ -176,7 +176,7 @@ export function NumbersTab({
                     colSpan={5}
                     className="py-14 px-4 text-center text-slate-500"
                   >
-                    No numbers assigned to your account yet.
+                    No numbers assigned to your account yet. Request a range from the Request Numbers tab to get started.
                   </td>
                 </tr>
               ) : (
@@ -204,18 +204,18 @@ export function NumbersTab({
                       {n.range_name || "—"}
                     </td>
                     <td className="py-3 px-4 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
-                      {n.a2p_rate.toFixed(3)} {n.currency}
+                      {n.otp_count ?? 0}
                     </td>
                     <td className="py-3 px-4 font-mono text-slate-400 tabular-nums whitespace-nowrap">
                       {formatDateTime(n.assigned_at)}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
-                      {apiOnlyOtpMode ? (
+                      <div className="inline-flex items-center gap-3">
                         <button
                           type="button"
                           onClick={() => copyApiEndpoint(n.number)}
-                          className="inline-flex items-center gap-1.5 text-xs text-violet-300 hover:text-white transition-colors cursor-pointer"
-                          title="Copy API URL to fetch OTPs for this number"
+                          className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-white transition-colors cursor-pointer"
+                          title="Copy long-poll OTP API URL for this number"
                         >
                           {copiedApiNum === n.number ? (
                             <>
@@ -225,20 +225,21 @@ export function NumbersTab({
                           ) : (
                             <>
                               <Code2 className="h-3.5 w-3.5" />
-                              <span>Copy OTP API</span>
+                              <span>API URL</span>
                             </>
                           )}
                         </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onViewMessages(n.number)}
-                          className="inline-flex items-center gap-1.5 text-xs text-violet-300 hover:text-white transition-colors cursor-pointer"
-                        >
-                          <MessageSquare className="h-3.5 w-3.5" />
-                          <span>View OTPs</span>
-                        </button>
-                      )}
+                        {!apiOnlyOtpMode && (
+                          <button
+                            type="button"
+                            onClick={() => onViewMessages(n.number)}
+                            className="inline-flex items-center gap-1.5 text-xs text-violet-300 hover:text-white transition-colors cursor-pointer"
+                          >
+                            <MessageSquare className="h-3.5 w-3.5" />
+                            <span>View OTPs</span>
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))

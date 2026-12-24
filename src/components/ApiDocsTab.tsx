@@ -59,47 +59,59 @@ export function ApiDocsTab({
   }
 
   const snippets: Record<Lang, string> = {
-    curl: `# List assigned numbers
-curl -H "Authorization: Bearer ${displayKey}" \\
-  -H "Accept: application/json" \\
-  "${origin}/api/v1/numbers?per_page=10"
+    curl: `# 1. See active working ranges (hot traffic)
+curl -H "X-API-Key: ${displayKey}" \\
+  "${origin}/api/v1/hot-ranges?limit=10"
 
-# Fetch latest OTP messages for a number (with or without '+' prefix)
-curl -H "Authorization: Bearer ${displayKey}" \\
-  -H "Accept: application/json" \\
-  "${origin}/api/v1/messages?number=258840000001&otp_only=1&per_page=5"
+# 2. Request numbers from a working range (admin approves)
+curl -X POST -H "X-API-Key: ${displayKey}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"rangeName":"MOZAMBIQUE 258","requestedCount":10,"serviceNote":"WhatsApp"}' \\
+  "${origin}/api/v1/number-requests"
 
-# Fetch statistics & account usage
+# 3. List your assigned numbers (with OTP counts)
 curl -H "Authorization: Bearer ${displayKey}" \\
-  "${origin}/api/v1/statistics"`,
+  "${origin}/api/v1/numbers?per_page=50"
+
+# 4. Automation OTP pull with instant long-polling (waits up to 20s)
+curl -H "X-API-Key: ${displayKey}" \\
+  "${origin}/api/v1/otp?number=258840000001&wait=20"`,
     node: `const API_BASE = "${origin}/api/v1";
 const API_KEY = process.env.SMS_PANEL_API_KEY;
+const headers = { "X-API-Key": API_KEY, Accept: "application/json" };
 
-async function getOtps(number) {
-  const res = await fetch(
-    \`\${API_BASE}/messages?number=\${encodeURIComponent(number)}&otp_only=1&per_page=5\`,
-    {
-      headers: {
-        Authorization: \`Bearer \${API_KEY}\`,
-        Accept: "application/json",
-      },
-    }
-  );
-  if (!res.ok) throw new Error(\`HTTP \${res.status}\`);
-  return res.json();
-}`,
+// 1. Fetch your assigned numbers
+const { data: numbers } = await fetch(\`\${API_BASE}/numbers?per_page=50\`, { headers }).then((r) => r.json());
+const targetNumber = numbers[0]?.number;
+
+// 2. Wait up to 20s for a live OTP on that number
+const otpRes = await fetch(
+  \`\${API_BASE}/otp?number=\${encodeURIComponent(targetNumber)}&wait=20\`,
+  { headers }
+).then((r) => r.json());
+
+console.log(otpRes.found, otpRes.otp_code, otpRes.data);`,
     python: `import os
 import requests
 
 API_BASE = "${origin}/api/v1"
 headers = {
-    "Authorization": f"Bearer {os.environ['SMS_PANEL_API_KEY']}",
+    "X-API-Key": os.environ["SMS_PANEL_API_KEY"],
     "Accept": "application/json",
 }
 
-numbers = requests.get(f"{API_BASE}/numbers?per_page=10", headers=headers, timeout=15).json()
-messages = requests.get(f"{API_BASE}/messages?per_page=10", headers=headers, timeout=15).json()
-print(numbers, messages)`,
+# 1. Fetch assigned numbers
+numbers = requests.get(f"{API_BASE}/numbers?per_page=50", headers=headers, timeout=15).json()["data"]
+target = numbers[0]["number"]
+
+# 2. Long-poll for OTP (returns immediately when an OTP arrives, max 20s wait)
+otp_res = requests.get(
+    f"{API_BASE}/otp",
+    params={"number": target, "wait": 20},
+    headers=headers,
+    timeout=30,
+).json()
+print(otp_res["found"], otp_res["otp_code"], otp_res["data"])`,
   };
 
   return (
@@ -132,7 +144,7 @@ print(numbers, messages)`,
           </button>
         </div>
         <span className="text-xs text-slate-400 font-mono tabular-nums">
-          Balance: ${(user.balanceUsd ?? 0).toFixed(4)} · Rate: ${(user.effectiveOtpCostUsd ?? 0).toFixed(4)}/OTP
+          Auth: Bearer or X-API-Key · {user.rateLimitPerMin} req/min
         </span>
       </div>
 
@@ -149,12 +161,12 @@ print(numbers, messages)`,
               <span>Your API Key</span>
             </div>
             <h2 className="text-base font-semibold text-white">
-              Bearer Authentication Token
+              Automation API Token
             </h2>
             <p className="text-xs text-slate-400 mt-1 max-w-xl">
-              Pass this key in the <code className="font-mono text-slate-300">Authorization: Bearer</code> header
-              when calling <code className="font-mono text-slate-300">/api/v1/*</code>. For security, full keys are
-              only displayed right after creation or rotation.
+              Pass this key using <code className="font-mono text-slate-300">Authorization: Bearer &lt;key&gt;</code> or{" "}
+              <code className="font-mono text-slate-300">X-API-Key: &lt;key&gt;</code> on any{" "}
+              <code className="font-mono text-slate-300">/api/v1/*</code> endpoint. Full keys are only displayed right after creation or rotation.
             </p>
           </div>
           <button
@@ -240,14 +252,38 @@ print(numbers, messages)`,
           {[
             {
               method: "GET",
+              path: "/api/v1/otp",
+              desc: "Automation-friendly flat OTP endpoint. Supports instant long-polling (wait=1..25 seconds) so scripts receive OTP + number immediately when it arrives.",
+              query: "?number=&source=&since=&wait=20&limit=10",
+            },
+            {
+              method: "GET",
               path: "/api/v1/numbers",
-              desc: "Returns paginated assigned numbers with range name, A2P rate, currency, and assignment date.",
-              query: "?page=1&per_page=20&search=",
+              desc: "Returns paginated numbers assigned to your account, including range_name, otp_count, and last_otp_at.",
+              query: "?page=1&per_page=50&search=",
+            },
+            {
+              method: "GET",
+              path: "/api/v1/hot-ranges",
+              desc: "Lists actively working ranges with 1h/24h message counts, unassigned capacity, and top services (no OTP codes exposed).",
+              query: "?limit=20",
+            },
+            {
+              method: "POST",
+              path: "/api/v1/number-requests",
+              desc: "Submits a request for numbers from a range (rangeName, requestedCount, optional serviceNote) for admin approval.",
+              query: "",
+            },
+            {
+              method: "GET",
+              path: "/api/v1/number-requests",
+              desc: "Lists your number requests, approval status, and approved assigned numbers.",
+              query: "",
             },
             {
               method: "GET",
               path: "/api/v1/messages",
-              desc: "Returns newest-first SMS messages with extracted otp_code. Filter by number (with or without +), otp_only=1, source, or YYYY-MM-DD dates.",
+              desc: "Returns newest-first SMS messages with extracted otp_code for your assigned numbers.",
               query: "?number=&otp_only=1&source=&start_date=&end_date=&per_page=20",
             },
             {

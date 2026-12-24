@@ -14,6 +14,7 @@ import {
   Bell,
   Network,
   LifeBuoy,
+  Send,
 } from "lucide-react";
 import { apiRequest, setSessionToken, getSessionToken } from "./api";
 import type {
@@ -27,6 +28,7 @@ import { AuthView } from "./components/AuthView";
 import { OverviewTab } from "./components/OverviewTab";
 import { MessagesTab } from "./components/MessagesTab";
 import { NumbersTab } from "./components/NumbersTab";
+import { NumberRequestsTab } from "./components/NumberRequestsTab";
 import { ApiDocsTab } from "./components/ApiDocsTab";
 import { BillingTab } from "./components/BillingTab";
 import { AdminTab, type AdminSubTab } from "./components/AdminTab";
@@ -37,6 +39,7 @@ import SupportTab from "./components/SupportTab";
 
 type ActiveTab =
   | "overview"
+  | "requests"
   | "messages"
   | "numbers"
   | "reports"
@@ -52,13 +55,14 @@ export default function App() {
   const [user, setUser] = useState<PublicUser | null>(null);
   const [freshApiKey, setFreshApiKey] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
-  const [adminSubTab, setAdminSubTab] = useState<AdminSubTab>("users");
+  const [adminSubTab, setAdminSubTab] = useState<AdminSubTab>("requests");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [liveMessages, setLiveMessages] = useState<MessageRecord[]>([]);
   const [numberFilter, setNumberFilter] = useState("");
+  const [requestedRange, setRequestedRange] = useState("");
   const [sseConnected, setSseConnected] = useState(false);
   const [isSetupRoute, setIsSetupRoute] = useState(
     () => window.location.hash === "#setup"
@@ -190,7 +194,9 @@ export default function App() {
   }
 
   const canViewDashboardOtps =
-    !user ? false : user.role === "admin" || Boolean(overview?.access?.allowUserDashboardOtpView);
+    !user
+      ? false
+      : user.role === "admin" || overview?.access?.allowUserDashboardOtpView !== false;
 
   function handleViewNumberMessages(num: string) {
     if (!canViewDashboardOtps) {
@@ -199,6 +205,11 @@ export default function App() {
     }
     setNumberFilter(num);
     setActiveTab("messages");
+  }
+
+  function handleRequestRange(rangeName: string) {
+    setRequestedRange(rangeName);
+    setActiveTab("requests");
   }
 
   function handleGoToAdminApi() {
@@ -236,16 +247,23 @@ export default function App() {
     icon: typeof Activity;
     adminOnly?: boolean;
     resellerOnly?: boolean;
+    badge?: number;
   }[] = [
     { id: "overview", label: "Live Traffic", icon: Activity },
+    {
+      id: "requests",
+      label: "Request Numbers",
+      icon: Send,
+      badge: overview?.pendingNumberRequestsCount || undefined,
+    },
     { id: "messages", label: "OTP Inbox", icon: MessageSquare },
-    { id: "numbers", label: "Numbers", icon: Phone },
-    { id: "reports", label: "Reports & Pricing", icon: BarChart3 },
-    { id: "billing", label: "Billing", icon: Wallet },
+    { id: "numbers", label: "My Numbers", icon: Phone },
+    { id: "api", label: "API Access", icon: Code2 },
+    { id: "reports", label: "Reports & Ranges", icon: BarChart3 },
+    { id: "billing", label: "Billing", icon: Wallet, adminOnly: true },
     { id: "reseller", label: "Reseller", icon: Network, resellerOnly: true },
     { id: "alerts", label: "Alerts & 2FA", icon: Bell },
     { id: "support", label: "Support", icon: LifeBuoy },
-    { id: "api", label: "API Access", icon: Code2 },
     { id: "admin", label: "Admin Panel", icon: Shield, adminOnly: true },
   ];
 
@@ -283,7 +301,12 @@ export default function App() {
                 }`}
               >
                 <Icon className={`h-4 w-4 shrink-0 ${active ? "text-blue-400" : "text-slate-500"}`} />
-                <span>{item.label}</span>
+                <span className="flex-1 text-left">{item.label}</span>
+                {item.badge ? (
+                  <span className="text-[11px] font-mono tabular-nums text-amber-300">
+                    {item.badge}
+                  </span>
+                ) : null}
               </button>
             );
           })}
@@ -298,7 +321,9 @@ export default function App() {
               {user.email || `@${user.username}`}
             </p>
             <p className="text-[11px] text-blue-300 font-mono tabular-nums mt-0.5">
-              ${(overview?.billing?.balanceUsd ?? user.balanceUsd ?? 0).toFixed(4)}
+              {user.role === "admin"
+                ? "Administrator"
+                : `${overview?.summary.totalNumbers ?? user.allowedNumbers.length} assigned numbers`}
             </p>
           </div>
           <button
@@ -414,6 +439,17 @@ export default function App() {
               onRefresh={loadOverview}
               onGoToAdminApi={handleGoToAdminApi}
               onFilterNumber={handleViewNumberMessages}
+              onRequestRange={handleRequestRange}
+            />
+          )}
+
+          {activeTab === "requests" && (
+            <NumberRequestsTab
+              prefilledRange={requestedRange}
+              onClearPrefill={() => setRequestedRange("")}
+              onOpenMyNumbers={() => setActiveTab("numbers")}
+              onOpenOtpInbox={() => setActiveTab("messages")}
+              onOpenApiDocs={() => setActiveTab("api")}
             />
           )}
 
@@ -435,7 +471,7 @@ export default function App() {
                   </h2>
                   <p className="text-xs text-slate-400 leading-relaxed">
                     Fetch assigned numbers via <code className="font-mono text-slate-200">GET /api/v1/numbers</code> and
-                    retrieve OTP codes directly via <code className="font-mono text-slate-200">GET /api/v1/messages?number=...</code> using your personal API key.
+                    retrieve OTP codes directly via <code className="font-mono text-slate-200">GET /api/v1/otp?number=...&amp;wait=20</code> using your personal API key.
                   </p>
                 </div>
                 <button
@@ -460,7 +496,7 @@ export default function App() {
 
           {activeTab === "reports" && <ReportsTab />}
 
-          {activeTab === "billing" && (
+          {activeTab === "billing" && user.role === "admin" && (
             <BillingTab
               onUserUpdated={setUser}
             />
