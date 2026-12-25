@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   XCircle,
   Code2,
+  Search,
 } from "lucide-react";
 import { apiRequest, formatRelativeTime } from "../api";
 import type { HotRangeItem, NumberRequest } from "../types";
@@ -30,6 +31,9 @@ export function NumberRequestsTab({
   onOpenApiDocs,
 }: NumberRequestsTabProps) {
   const [hotRanges, setHotRanges] = useState<HotRangeItem[]>([]);
+  const [availableServices, setAvailableServices] = useState<string[]>([]);
+  const [serviceFilter, setServiceFilter] = useState("");
+  const [rangeSearch, setRangeSearch] = useState("");
   const [requests, setRequests] = useState<NumberRequest[]>([]);
   const [assignedCount, setAssignedCount] = useState(0);
   const [rangeName, setRangeName] = useState(prefilledRange);
@@ -50,13 +54,20 @@ export function NumberRequestsTab({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
+      const rangeParams = new URLSearchParams({ limit: "500" });
+      if (serviceFilter.trim()) rangeParams.set("service", serviceFilter.trim());
       const [rangesRes, reqRes] = await Promise.all([
-        apiRequest<{ ranges: HotRangeItem[] }>("/api/dashboard/hot-ranges"),
+        apiRequest<{ ranges: HotRangeItem[]; availableServices?: string[] }>(
+          `/api/dashboard/hot-ranges?${rangeParams.toString()}`
+        ),
         apiRequest<{ requests: NumberRequest[]; assignedCount: number }>(
           "/api/dashboard/number-requests"
         ),
       ]);
       setHotRanges(rangesRes.ranges);
+      if (Array.isArray(rangesRes.availableServices)) {
+        setAvailableServices(rangesRes.availableServices);
+      }
       setRequests(reqRes.requests);
       setAssignedCount(reqRes.assignedCount);
     } catch (err) {
@@ -67,7 +78,7 @@ export function NumberRequestsTab({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [serviceFilter]);
 
   useEffect(() => {
     loadData();
@@ -116,6 +127,25 @@ export function NumberRequestsTab({
   }
 
   const pendingCount = requests.filter((r) => r.status === "pending").length;
+  const searchLower = rangeSearch.trim().toLowerCase();
+  const visibleRanges = searchLower
+    ? hotRanges.filter(
+        (r) =>
+          r.rangeName.toLowerCase().includes(searchLower) ||
+          r.topSources.some((s) => s.toLowerCase().includes(searchLower))
+      )
+    : hotRanges;
+  const serviceOptions = Array.from(
+    new Set([
+      "Facebook",
+      "Instagram",
+      "WhatsApp",
+      "Telegram",
+      "Google",
+      "TikTok",
+      ...availableServices,
+    ])
+  ).sort((a, b) => a.localeCompare(b));
 
   return (
     <div className="space-y-6">
@@ -267,19 +297,50 @@ export function NumberRequestsTab({
 
         {/* Active / Hot Ranges */}
         <section className="lg:col-span-7 rounded-xl bg-[#0F1629] border border-[#1E2A45] overflow-hidden">
-          <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#1E2A45]">
-            <div className="flex items-center gap-2">
-              <Flame className="h-4 w-4 text-amber-400" />
-              <h2 className="text-sm font-semibold text-white">Active Working Ranges</h2>
+          <div className="px-5 py-3.5 border-b border-[#1E2A45] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Flame className="h-4 w-4 text-amber-400" />
+                <h2 className="text-sm font-semibold text-white">Active Working Ranges</h2>
+                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                  ({visibleRanges.length})
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={loadData}
+                className="inline-flex items-center gap-1.5 text-xs text-slate-300 hover:text-white cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+                <span>Refresh</span>
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={loadData}
-              className="inline-flex items-center gap-1.5 text-xs text-slate-300 hover:text-white cursor-pointer"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-              <span>Refresh</span>
-            </button>
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+              <div className="sm:col-span-7 relative">
+                <Search className="h-3.5 w-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={rangeSearch}
+                  onChange={(e) => setRangeSearch(e.target.value)}
+                  placeholder="Search any range or service..."
+                  className="w-full rounded-lg bg-[#090D16] border border-[#1E2A45] pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                />
+              </div>
+              <div className="sm:col-span-5">
+                <select
+                  value={serviceFilter}
+                  onChange={(e) => setServiceFilter(e.target.value)}
+                  className="w-full rounded-lg bg-[#090D16] border border-[#1E2A45] px-2.5 py-1.5 text-xs text-white focus:outline-none"
+                >
+                  <option value="">All Services (All Ranges)</option>
+                  {serviceOptions.map((svc) => (
+                    <option key={svc} value={svc}>
+                      {svc}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
           </div>
 
           <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
@@ -289,25 +350,33 @@ export function NumberRequestsTab({
                   <th className="py-2.5 px-4">Range</th>
                   <th className="py-2.5 px-4 whitespace-nowrap">Success Rate</th>
                   <th className="py-2.5 px-4">Services</th>
-                  <th className="py-2.5 px-4 text-right whitespace-nowrap">1h / 24h</th>
+                  <th className="py-2.5 px-4 text-right whitespace-nowrap">
+                    {serviceFilter ? `${serviceFilter} OTP` : "1h / 24h"}
+                  </th>
                   <th className="py-2.5 px-4 text-right whitespace-nowrap">Free</th>
                   <th className="py-2.5 px-4 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#18233D] text-xs">
-                {hotRanges.length === 0 ? (
+                {visibleRanges.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-10 px-4 text-center text-slate-500">
-                      No active ranges synced yet. Once traffic arrives, hot ranges will show here automatically.
+                      {serviceFilter || searchLower
+                        ? "No matching ranges found. Clear filters to see all available ranges."
+                        : "No active ranges synced yet. Once admin adds ranges or traffic arrives, they will show here."}
                     </td>
                   </tr>
                 ) : (
-                  [...hotRanges]
+                  [...visibleRanges]
                     .sort((a, b) => {
+                      if (serviceFilter && (b.serviceOtps24h ?? 0) !== (a.serviceOtps24h ?? 0)) {
+                        return (b.serviceOtps24h ?? 0) - (a.serviceOtps24h ?? 0);
+                      }
                       if ((b.successRatePct ?? 0) !== (a.successRatePct ?? 0)) {
                         return (b.successRatePct ?? 0) - (a.successRatePct ?? 0);
                       }
-                      return b.messages24h - a.messages24h;
+                      if (b.messages24h !== a.messages24h) return b.messages24h - a.messages24h;
+                      return b.unassignedCount - a.unassignedCount;
                     })
                     .map((r, idx) => {
                       const badgeCls =
@@ -347,11 +416,19 @@ export function NumberRequestsTab({
                         {r.topSources.length > 0 ? r.topSources.join(", ") : "—"}
                       </td>
                       <td className="py-3 px-4 text-right font-mono text-slate-200 tabular-nums whitespace-nowrap">
-                        <span className={r.messages1h > 0 ? "text-emerald-300" : "text-slate-400"}>
-                          {r.messages1h}
-                        </span>
-                        <span className="text-slate-600"> / </span>
-                        <span>{r.messages24h}</span>
+                        {serviceFilter ? (
+                          <span className={(r.serviceOtps24h ?? 0) > 0 ? "text-emerald-300" : "text-slate-400"}>
+                            {r.serviceOtps24h ?? 0}
+                          </span>
+                        ) : (
+                          <>
+                            <span className={r.messages1h > 0 ? "text-emerald-300" : "text-slate-400"}>
+                              {r.messages1h}
+                            </span>
+                            <span className="text-slate-600"> / </span>
+                            <span>{r.messages24h}</span>
+                          </>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-right font-mono text-slate-300 tabular-nums whitespace-nowrap">
                         {r.unassignedCount}

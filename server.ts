@@ -4288,6 +4288,369 @@ app.post("/api/admin/numbers/return", requireAdmin, (req: Request, res: Response
   });
 });
 
+// Helper: extract clean phone digit strings (6-18 digits) from array or pasted TXT/CSV text
+function parseBulkPhoneCandidates(input: unknown, maxItems = 5000): {
+  valid: string[];
+  invalidCount: number;
+  truncated: boolean;
+} {
+  const rawTokens: string[] = [];
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (item === null || item === undefined) continue;
+      const line = String(item).trim();
+      if (line) rawTokens.push(line);
+    }
+  } else if (typeof input === "string") {
+    for (const line of input.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      rawTokens.push(trimmed);
+    }
+  }
+
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  let invalidCount = 0;
+  let truncated = false;
+
+  for (const line of rawTokens) {
+    if (valid.length >= maxItems) {
+      truncated = true;
+      break;
+    }
+    // Support CSV lines ("+258841234567,Range,Note") as well as whitespace/semicolon separated entries
+    const columns = line.split(/[,\t;]+/).map((c) => c.trim().replace(/^["']|["']$/g, ""));
+    // If line looks like a single header without any 6-18 digit phone candidate, skip quietly or count invalid
+    let foundDigits = "";
+    for (const col of columns) {
+      // Allow digits, +, spaces, dashes, parens, dots
+      const stripped = col.replace(/[+\s\-().]/g, "");
+      if (/^\d{6,18}$/.test(stripped)) {
+        foundDigits = stripped;
+        break;
+      }
+    }
+    if (!foundDigits) {
+      // Fallback: handle plain space-separated numbers on a single line (if not a CSV header)
+      const fallbackParts = line.split(/\s+/).filter(Boolean);
+      let addedAny = false;
+      for (const part of fallbackParts) {
+        const clean = part.replace(/^["'+(\[]|[)"'\],;]+$/g, "").replace(/[+\s\-().]/g, "");
+        if (/^\d{6,18}$/.test(clean)) {
+          if (valid.length >= maxItems) {
+            truncated = true;
+            break;
+          }
+          if (!seen.has(clean)) {
+            seen.add(clean);
+            valid.push(clean);
+          }
+          addedAny = true;
+        }
+      }
+      if (!addedAny) {
+        // Ignore obvious header rows like "number,range"
+        if (!/^(number|phone|msisdn|range|status)\b/i.test(line)) {
+          invalidCount += 1;
+        }
+      }
+      continue;
+    }
+    if (!seen.has(foundDigits)) {
+      seen.add(foundDigits);
+      valid.push(foundDigits);
+    }
+  }
+
+  return { valid, invalidCount, truncated };
+}
+
+// Admin: Bulk import numbers into pool (existing or brand-new range) with optional overwrite or immediate user assignment
+app.post("/api/admin/numbers/import", requireAdmin, (req: Request, res: Response) => {
+  const rangeName = String(req.body?.rangeName || "").trim().slice(0, 80);
+  if (!rangeName) {
+    res.status(400).json({
+      success: false,
+      error: { code: "INVALID_RANGE", message: "Range name is required." },
+    });
+    return;
+  }
+
+  const overwriteRange = Boolean(req.body?.overwriteRange);
+  const assignUserId = String(req.body?.assignUserId || "").trim();
+  let targetUser: StoredUser | null = null;
+  if (assignUserId) {
+    const found = store.users.find((u) => u.id === assignUserId && u.role !== "admin");
+    if (!found) {
+      res.status(404).json({
+        success: false,
+        error: { code: "USER_NOT_FOUND", message: "Selected user account was not found." },
+      });
+      return;
+    }
+    targetUser = found;
+  }
+
+  const parsed = parseBulkPhoneCandidates(req.body?.numbers, 5000);
+  if (parsed.valid.length === 0) {
+    res.status(400).json({
+      success: false,
+      error: {
+        code: "NO_VALID_NUMBERS",
+        message: "No valid phone numbers found. Provide numbers with 6 to 18 digits (one per line or CSV).",
+      },
+    });
+    return;
+  }
+
+  const existingByDigits = new Map<string, NumberRecord>();
+  for (const n of store.numbers) {
+    const d = normalizeDigits(n.number) || n.number.trim();
+    if (d && !existingByDigits.has(d)) existingByDigits.set(d, n);
+  }
+
+  const nowIso = new Date().toISOString();
+  let addedCount = 0;
+  let updatedCount = 0;
+  let skippedDuplicates = 0;
+
+  for (const digits of parsed.valid) {
+    const existing = existingByDigits.get(digits);
+    if (existing) {
+      if (overwriteRange && existing.range_name !== rangeName) {
+        existing.range_name = rangeName;
+        updatedCount += 1;
+      } else {
+        skippedDuplicates += 1;
+      }
+      continue;
+    }
+    const rec: NumberRecord = {
+      number: digits,
+      range_name: rangeName,
+      a2p_rate: 0,
+      currency: "USD",
+      assigned_at: nowIso,
+    };
+    store.numbers.push(rec);
+    existingByDigits.set(digits, rec);
+    addedCount += 1;
+  }
+
+  let assignedCount = 0;
+  if (targetUser) {
+    const ownedSet = new Set<string>(
+      targetUser.allowedNumbers.map((x) => normalizeDigits(x) || x.trim()).filter(Boolean)
+    );
+    if (!targetUser.assignedNumberAt) targetUser.assignedNumberAt = {};
+    for (const digits of parsed.valid) {
+      if (!ownedSet.has(digits)) {
+        targetUser.allowedNumbers.push(digits);
+        ownedSet.add(digits);
+        assignedCount += 1;
+      }
+      if (!targetUser.assignedNumberAt[digits]) {
+        targetUser.assignedNumberAt[digits] = nowIso;
+      }
+    }
+    if (targetUser.allocationMode === "all") {
+      targetUser.allocationMode = "restricted";
+    }
+  }
+
+  const rangeLower = rangeName.toLowerCase();
+  const totalInRange = store.numbers.reduce(
+    (acc, n) => acc + ((n.range_name || "").trim().toLowerCase() === rangeLower ? 1 : 0),
+    0
+  );
+
+  persistStoreImmediate();
+  broadcastOverviewToClients();
+  pushActivity({
+    type: "system",
+    title: "Admin imported numbers to pool",
+    detail: `Range "${rangeName}": added ${addedCount}, updated ${updatedCount}, skipped ${skippedDuplicates}${
+      targetUser ? `, assigned ${assignedCount} to @${targetUser.username}` : ""
+    }`,
+  });
+
+  res.json({
+    success: true,
+    rangeName,
+    addedCount,
+    updatedCount,
+    skippedDuplicates,
+    invalidCount: parsed.invalidCount,
+    truncated: parsed.truncated,
+    assignedToUsername: targetUser ? targetUser.username : null,
+    assignedCount,
+    totalInRange,
+  });
+});
+
+// Admin: Live traffic & social-media range finder with free/total counts
+app.get("/api/admin/range-finder", requireAdmin, (req: Request, res: Response) => {
+  const service = String(req.query.service || "").trim();
+  const search = String(req.query.search || "").trim().toLowerCase();
+  const sortParam = String(req.query.sort || "rate").trim().toLowerCase();
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 500));
+
+  const baseSort: "active" | "rate" = sortParam === "active" ? "active" : "rate";
+  const allRanges = buildHotRangesData(500, baseSort, service);
+
+  const filtered = search
+    ? allRanges.filter(
+        (r) =>
+          r.rangeName.toLowerCase().includes(search) ||
+          r.topSources.some((src) => src.toLowerCase().includes(search))
+      )
+    : allRanges;
+
+  if (sortParam === "free") {
+    filtered.sort(
+      (a, b) =>
+        b.unassignedCount - a.unassignedCount ||
+        b.messages24h - a.messages24h ||
+        b.successRatePct - a.successRatePct
+    );
+  }
+
+  const allUnfiltered = service || search ? buildHotRangesData(500, "active", "") : allRanges;
+  const assignedDigits = getAssignedNumbersSet();
+  let totalFree = 0;
+  for (const n of store.numbers) {
+    const d = normalizeDigits(n.number) || n.number.trim();
+    if (!assignedDigits.has(d)) totalFree += 1;
+  }
+  const activeTraffic24h = allUnfiltered.reduce((acc, r) => acc + r.messages24h, 0);
+
+  const assignableUsers = store.users
+    .filter((u) => u.role !== "admin" && !u.banned)
+    .map((u) => ({
+      id: u.id,
+      username: u.username,
+      displayName: u.displayName,
+      assignedCount: u.allowedNumbers.length,
+    }))
+    .sort((a, b) => a.username.localeCompare(b.username));
+
+  res.json({
+    success: true,
+    ranges: filtered.slice(0, limit),
+    availableServices: getAvailableServices(),
+    users: assignableUsers,
+    summary: {
+      totalRanges: allUnfiltered.length,
+      totalPool: store.numbers.length,
+      totalFree,
+      activeTraffic24h,
+    },
+  });
+});
+
+// Admin: Export pool numbers as .txt or formula-safe .csv
+app.get("/api/admin/numbers/export", requireAdmin, (req: Request, res: Response) => {
+  const format = String(req.query.format || "csv").toLowerCase() === "txt" ? "txt" : "csv";
+  const rangeFilter = String(req.query.range || "").trim().toLowerCase();
+  const statusFilter = String(req.query.status || "all").trim().toLowerCase();
+  const searchFilter = String(req.query.search || "").trim().toLowerCase();
+
+  // Map digits -> list of non-admin usernames holding the number
+  const holdersByDigits = new Map<string, string[]>();
+  const rangeHolders = new Map<string, string[]>();
+  for (const u of store.users) {
+    if (u.role === "admin") continue;
+    for (const num of u.allowedNumbers) {
+      const d = normalizeDigits(num) || num.trim();
+      if (!d) continue;
+      const list = holdersByDigits.get(d);
+      if (list) list.push(u.username);
+      else holdersByDigits.set(d, [u.username]);
+    }
+    for (const rng of u.allowedRanges) {
+      const rKey = rng.trim().toLowerCase();
+      if (!rKey) continue;
+      const list = rangeHolders.get(rKey);
+      if (list) list.push(u.username);
+      else rangeHolders.set(rKey, [u.username]);
+    }
+  }
+
+  // Count OTPs per number from store.messages
+  const otpCountByDigits = new Map<string, number>();
+  for (const m of store.messages) {
+    if (!m.otpCode) continue;
+    const d = normalizeDigits(m.number) || m.number.trim();
+    if (!d) continue;
+    otpCountByDigits.set(d, (otpCountByDigits.get(d) || 0) + 1);
+  }
+
+  const rows = store.numbers
+    .map((n) => {
+      const d = normalizeDigits(n.number) || n.number.trim();
+      const rangeName = (n.range_name || "General").trim() || "General";
+      const rKey = rangeName.toLowerCase();
+      const directHolders = holdersByDigits.get(d) || [];
+      const inheritedHolders = rangeHolders.get(rKey) || [];
+      const holders = Array.from(new Set([...directHolders, ...inheritedHolders]));
+      const isAssigned = holders.length > 0;
+      return {
+        number: n.number,
+        digits: d,
+        rangeName,
+        rKey,
+        status: isAssigned ? "assigned" : "free",
+        holders,
+        otps: otpCountByDigits.get(d) || 0,
+        assignedAt: n.assigned_at || "",
+      };
+    })
+    .filter((row) => {
+      if (rangeFilter && row.rKey !== rangeFilter) return false;
+      if (statusFilter === "free" && row.status !== "free") return false;
+      if (statusFilter === "assigned" && row.status !== "assigned") return false;
+      if (searchFilter) {
+        const hay = `${row.number} ${row.rangeName} ${row.holders.join(" ")}`.toLowerCase();
+        if (!hay.includes(searchFilter)) return false;
+      }
+      return true;
+    });
+
+  const safeRangeSlug = rangeFilter
+    ? rangeFilter.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").slice(0, 32)
+    : "pool";
+
+  if (format === "txt") {
+    const body = rows.map((r) => r.number).join("\n");
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="numbers-${safeRangeSlug}-${statusFilter}.txt"`
+    );
+    res.send(body);
+    return;
+  }
+
+  const header = "Number,Range,Status,Holders,OTPs,Added At";
+  const csvLines = rows.map((r) =>
+    [
+      sanitizeCsvCell(r.number),
+      sanitizeCsvCell(r.rangeName),
+      sanitizeCsvCell(r.status),
+      sanitizeCsvCell(r.holders.join("; ")),
+      sanitizeCsvCell(r.otps),
+      sanitizeCsvCell(r.assignedAt),
+    ].join(",")
+  );
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader(
+    "Content-Disposition",
+    `attachment; filename="numbers-${safeRangeSlug}-${statusFilter}.csv"`
+  );
+  res.send([header, ...csvLines].join("\n"));
+});
+
 app.put("/api/dashboard/numbers/meta", requireAuth, (req: Request, res: Response) => {
   const result = applyUserNumberMetaUpdate(req.authUser!, {
     number: String(req.body?.number || ""),
@@ -4868,9 +5231,10 @@ function getAvailableNumbersForRange(rangeName: string, targetUserId: string, ex
 app.get("/api/dashboard/hot-ranges", requireAuth, (req: Request, res: Response) => {
   const sortBy = req.query.sort === "rate" ? "rate" : "active";
   const service = String(req.query.service || "").trim();
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 100));
   res.json({
     success: true,
-    ranges: buildHotRangesData(50, sortBy, service),
+    ranges: buildHotRangesData(limit, sortBy, service),
     availableServices: getAvailableServices(),
   });
 });

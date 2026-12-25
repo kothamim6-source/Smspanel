@@ -140,6 +140,39 @@ export async function downloadAdminBackup(scope: "all" | "users"): Promise<void>
   URL.revokeObjectURL(url);
 }
 
+export async function downloadAdminNumbersExport(
+  format: "txt" | "csv",
+  opts: { range?: string; status?: "all" | "free" | "assigned"; search?: string } = {}
+): Promise<void> {
+  const params = new URLSearchParams({ format });
+  if (opts.range?.trim()) params.set("range", opts.range.trim());
+  if (opts.status && opts.status !== "all") params.set("status", opts.status);
+  if (opts.search?.trim()) params.set("search", opts.search.trim());
+  const headers = new Headers();
+  if (memoryToken) headers.set("Authorization", `Bearer ${memoryToken}`);
+  const res = await fetch(`/api/admin/numbers/export?${params.toString()}`, { headers });
+  if (!res.ok) {
+    const err = await res.json().catch(() => null);
+    throw new ApiError(
+      err?.error?.message || "Failed to export pool numbers.",
+      res.status,
+      err?.error?.code
+    );
+  }
+  const blob = await res.blob();
+  const slug = opts.range?.trim()
+    ? opts.range.trim().replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").slice(0, 32)
+    : "pool";
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `numbers-${slug}-${opts.status || "all"}.${format}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 export function formatRelativeTime(iso: string | null): string {
   if (!iso) return "Never";
   const t = Date.parse(iso);
