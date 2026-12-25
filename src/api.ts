@@ -1,8 +1,28 @@
-// Session token lives strictly in memory (never stored in localStorage/sessionStorage)
-let memoryToken: string | null = null;
+const SESSION_STORAGE_KEY = "pulsesms_session_token";
+
+function readStoredToken(): string | null {
+  try {
+    const val = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+let memoryToken: string | null =
+  typeof window !== "undefined" ? readStoredToken() : null;
 
 export function setSessionToken(token: string | null): void {
   memoryToken = token;
+  try {
+    if (token) {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors (e.g., restricted browsing mode)
+  }
 }
 
 export function getSessionToken(): string | null {

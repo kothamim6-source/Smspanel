@@ -378,7 +378,7 @@ let SESSION_SECRET = envSessionSecret || crypto.randomBytes(32).toString("hex");
 
 const DATA_DIR = path.resolve(APP_ROOT, "data");
 const STORE_PATH = path.resolve(DATA_DIR, "store.json");
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_MESSAGES = 5000;
 const MAX_ACTIVITY = 150;
 const MAX_WEBHOOK_LOGS = 120;

@@ -17,7 +17,7 @@ import {
   Send,
   Radio,
 } from "lucide-react";
-import { apiRequest, setSessionToken, getSessionToken } from "./api";
+import { apiRequest, ApiError, setSessionToken, getSessionToken } from "./api";
 import type {
   ActivityEvent,
   LiveFeedItem,
@@ -63,6 +63,9 @@ type ActiveTab =
 export default function App() {
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [user, setUser] = useState<PublicUser | null>(null);
+  const [restoringSession, setRestoringSession] = useState<boolean>(
+    () => Boolean(getSessionToken())
+  );
   const [freshApiKey, setFreshApiKey] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
   const [adminSubTab, setAdminSubTab] = useState<AdminSubTab>("requests");
@@ -87,16 +90,44 @@ export default function App() {
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
-  // Check initial setup status
+  // Check initial setup status and restore saved session on reload
   useEffect(() => {
+    let active = true;
     apiRequest<SetupStatus>("/api/auth/setup-status")
-      .then((res) => setSetupStatus(res))
-      .catch(() =>
-        setSetupStatus({
-          adminClaimRequired: false,
-          envAdminConfigured: false,
+      .then((res) => {
+        if (active) setSetupStatus(res);
+      })
+      .catch(() => {
+        if (active) {
+          setSetupStatus({
+            adminClaimRequired: false,
+            envAdminConfigured: false,
+          });
+        }
+      });
+
+    if (getSessionToken()) {
+      apiRequest<{ user: PublicUser }>("/api/auth/me")
+        .then((res) => {
+          if (active) setUser(res.user);
         })
-      );
+        .catch((err) => {
+          if (!active) return;
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            setSessionToken(null);
+            setUser(null);
+          }
+        })
+        .finally(() => {
+          if (active) setRestoringSession(false);
+        });
+    } else {
+      setRestoringSession(false);
+    }
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   const loadOverview = useCallback(async () => {
@@ -105,8 +136,11 @@ export default function App() {
     try {
       const res = await apiRequest<OverviewResponse>("/api/dashboard/overview");
       setOverview(res);
-    } catch {
-      // handled gracefully in UI
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setSessionToken(null);
+        setUser(null);
+      }
     } finally {
       setOverviewLoading(false);
     }
@@ -249,7 +283,7 @@ export default function App() {
     setActiveTab("admin");
   }
 
-  if (!setupStatus) {
+  if (!setupStatus || restoringSession) {
     return (
       <div className="min-h-screen bg-[#090D16] flex items-center justify-center text-sm text-slate-400">
         Loading workspace...
