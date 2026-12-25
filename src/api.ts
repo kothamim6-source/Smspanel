@@ -90,6 +90,36 @@ export async function downloadMessagesCsv(): Promise<void> {
   URL.revokeObjectURL(url);
 }
 
+export async function downloadNumbersExport(
+  format: "txt" | "csv",
+  opts: { search?: string; tag?: string; flagged?: boolean } = {}
+): Promise<void> {
+  const params = new URLSearchParams({ format });
+  if (opts.search?.trim()) params.set("search", opts.search.trim());
+  if (opts.tag?.trim()) params.set("tag", opts.tag.trim());
+  if (opts.flagged) params.set("flagged", "1");
+  const headers = new Headers();
+  if (memoryToken) headers.set("Authorization", `Bearer ${memoryToken}`);
+  const res = await fetch(`/api/dashboard/numbers/export?${params.toString()}`, { headers });
+  if (!res.ok) {
+    const err = await res.json().catch(() => null);
+    throw new ApiError(
+      err?.error?.message || "Failed to export numbers.",
+      res.status,
+      err?.error?.code
+    );
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = format === "txt" ? "my-numbers.txt" : "my-numbers.csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 export async function downloadAdminBackup(scope: "all" | "users"): Promise<void> {
   const headers = new Headers();
   if (memoryToken) headers.set("Authorization", `Bearer ${memoryToken}`);

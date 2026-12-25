@@ -63,6 +63,27 @@ export interface NumberRecord {
   assigned_at: string;
   otp_count?: number;
   last_otp_at?: string | null;
+  tag?: string;
+  note?: string;
+  flagged?: boolean;
+  flagReason?: string;
+  flaggedAt?: string | null;
+}
+
+export interface NumberFlagReport {
+  id: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  number: string;
+  rangeName: string;
+  reason: string;
+  note: string;
+  status: "pending" | "dismissed" | "removed";
+  adminNote: string;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
 }
 
 export interface HotRangeItem {
@@ -72,6 +93,10 @@ export interface HotRangeItem {
   messages1h: number;
   messages24h: number;
   otps24h: number;
+  numbersWithOtpCount: number;
+  successRatePct: number;
+  successTier: "none" | "very_low" | "low" | "medium" | "good" | "high";
+  successLabel: string;
   topSources: string[];
   lastMessageAt: string | null;
 }
@@ -286,6 +311,11 @@ export interface RetentionSettings {
   lastCleanupAt: string | null;
   lastPurgedMessages: number;
   lastPurgedLogs: number;
+  autoReclaimEnabled: boolean;
+  autoReclaimHours: number;
+  lastReclaimAt: string | null;
+  lastReclaimedCount: number;
+  totalReclaimedCount: number;
 }
 
 export interface RetentionOverview {
@@ -295,6 +325,7 @@ export interface RetentionOverview {
     expiringMessagesCount: number;
     totalApiLogs: number;
     expiringLogsCount: number;
+    reclaimDueCount: number;
   };
 }
 

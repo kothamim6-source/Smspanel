@@ -287,6 +287,7 @@ export function NumberRequestsTab({
               <thead>
                 <tr className="border-b border-[#1E2A45] text-xs font-medium text-slate-400">
                   <th className="py-2.5 px-4">Range</th>
+                  <th className="py-2.5 px-4 whitespace-nowrap">Success Rate</th>
                   <th className="py-2.5 px-4">Services</th>
                   <th className="py-2.5 px-4 text-right whitespace-nowrap">1h / 24h</th>
                   <th className="py-2.5 px-4 text-right whitespace-nowrap">Free</th>
@@ -296,18 +297,51 @@ export function NumberRequestsTab({
               <tbody className="divide-y divide-[#18233D] text-xs">
                 {hotRanges.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="py-10 px-4 text-center text-slate-500">
+                    <td colSpan={6} className="py-10 px-4 text-center text-slate-500">
                       No active ranges synced yet. Once traffic arrives, hot ranges will show here automatically.
                     </td>
                   </tr>
                 ) : (
-                  hotRanges.map((r) => (
+                  [...hotRanges]
+                    .sort((a, b) => {
+                      if ((b.successRatePct ?? 0) !== (a.successRatePct ?? 0)) {
+                        return (b.successRatePct ?? 0) - (a.successRatePct ?? 0);
+                      }
+                      return b.messages24h - a.messages24h;
+                    })
+                    .map((r, idx) => {
+                      const badgeCls =
+                        r.successTier === "high"
+                          ? "bg-violet-950/50 border-violet-700/60 text-violet-300"
+                          : r.successTier === "good"
+                          ? "bg-emerald-950/50 border-emerald-700/60 text-emerald-300"
+                          : r.successTier === "medium"
+                          ? "bg-blue-950/50 border-blue-700/60 text-blue-300"
+                          : r.successTier === "low"
+                          ? "bg-orange-950/50 border-orange-700/60 text-orange-300"
+                          : r.successTier === "very_low"
+                          ? "bg-red-950/60 border-red-700/70 text-red-300"
+                          : "bg-slate-800/80 border-slate-700/70 text-slate-400";
+                      return (
                     <tr key={r.rangeName} className="hover:bg-[#141E36]/60">
                       <td className="py-3 px-4">
-                        <p className="font-mono text-blue-300 font-medium">{r.rangeName}</p>
+                        <p className="font-mono text-blue-300 font-medium">
+                          <span className="text-[10px] text-slate-500 mr-1.5">#{idx + 1}</span>
+                          {r.rangeName}
+                        </p>
                         <p className="text-[11px] text-slate-500 mt-0.5">
                           {r.lastMessageAt ? `Active ${formatRelativeTime(r.lastMessageAt)}` : `${r.numberCount} nums`}
                         </p>
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono font-semibold text-white tabular-nums">
+                            {(r.successRatePct ?? 0).toFixed(1)}%
+                          </span>
+                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${badgeCls}`}>
+                            {r.successLabel || "No Data"}
+                          </span>
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-slate-300">
                         {r.topSources.length > 0 ? r.topSources.join(", ") : "—"}
@@ -347,7 +381,8 @@ export function NumberRequestsTab({
                         </div>
                       </td>
                     </tr>
-                  ))
+                      );
+                    })
                 )}
               </tbody>
             </table>

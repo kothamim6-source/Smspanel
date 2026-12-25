@@ -23,6 +23,7 @@ import {
   Bell,
   HardDrive,
   Phone,
+  Flag,
 } from "lucide-react";
 import { apiRequest, formatDateTime, formatRelativeTime } from "../api";
 import type {
@@ -40,6 +41,7 @@ import { ApiLogsPanel } from "./ApiLogsPanel";
 import { AdminSupportPanel } from "./AdminSupportPanel";
 import { AdminBackupPanel } from "./AdminBackupPanel";
 import { AdminNumberRequestsPanel } from "./AdminNumberRequestsPanel";
+import { AdminNumberReportsPanel } from "./AdminNumberReportsPanel";
 
 const PERF_BADGE_CLASS: Record<PerformanceTier, string> = {
   none: "bg-slate-800/80 text-slate-400 border-slate-700/70",
@@ -53,6 +55,7 @@ const PERF_BADGE_CLASS: Record<PerformanceTier, string> = {
 
 export type AdminSubTab =
   | "requests"
+  | "flagged"
   | "users"
   | "billing"
   | "apilogs"
@@ -133,8 +136,11 @@ export function AdminTab({
   const [autoCleanupEnabled, setAutoCleanupEnabled] = useState(false);
   const [otpExpiryMinutes, setOtpExpiryMinutes] = useState("1440");
   const [apiLogExpiryHours, setApiLogExpiryHours] = useState("168");
+  const [autoReclaimEnabled, setAutoReclaimEnabled] = useState(false);
+  const [autoReclaimHours, setAutoReclaimHours] = useState("24");
   const [savingRetention, setSavingRetention] = useState(false);
   const [cleaningUp, setCleaningUp] = useState(false);
+  const [reclaiming, setReclaiming] = useState(false);
 
   // IVASMS config state
   const [config, setConfig] = useState<AdminIvasmsConfig | null>(null);
@@ -229,6 +235,8 @@ export function AdminTab({
       setAutoCleanupEnabled(res.settings.autoCleanupEnabled);
       setOtpExpiryMinutes(String(res.settings.otpExpiryMinutes));
       setApiLogExpiryHours(String(res.settings.apiLogExpiryHours));
+      setAutoReclaimEnabled(Boolean(res.settings.autoReclaimEnabled));
+      setAutoReclaimHours(String(res.settings.autoReclaimHours || 24));
     } catch (err) {
       setNotice({
         tone: "error",
@@ -567,10 +575,12 @@ export function AdminTab({
           autoCleanupEnabled,
           otpExpiryMinutes: Number(otpExpiryMinutes) || 0,
           apiLogExpiryHours: Number(apiLogExpiryHours) || 0,
+          autoReclaimEnabled,
+          autoReclaimHours: Math.max(1, Math.min(720, Number(autoReclaimHours) || 24)),
         }),
       });
       setRetention(res);
-      setNotice({ tone: "success", text: "Retention & OTP expiry policy saved." });
+      setNotice({ tone: "success", text: "Retention & number auto-reclaim policy saved." });
       onSyncComplete();
     } catch (err) {
       setNotice({
@@ -602,6 +612,33 @@ export function AdminTab({
       });
     } finally {
       setCleaningUp(false);
+    }
+  }
+
+  async function handleReclaimNow() {
+    setReclaiming(true);
+    setNotice(null);
+    try {
+      const res = await apiRequest<
+        RetentionOverview & { reclaimedCount: number; affectedUsers: number }
+      >("/api/admin/retention/reclaim", { method: "POST" });
+      setRetention({ settings: res.settings, stats: res.stats });
+      setNotice({
+        tone: "success",
+        text:
+          res.reclaimedCount > 0
+            ? `Reclaimed ${res.reclaimedCount} idle number(s) from ${res.affectedUsers} user(s) back to the free pool.`
+            : "No idle numbers are currently due for reclaim.",
+      });
+      void loadUsers();
+      onSyncComplete();
+    } catch (err) {
+      setNotice({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Auto-reclaim failed.",
+      });
+    } finally {
+      setReclaiming(false);
     }
   }
 
@@ -747,6 +784,7 @@ export function AdminTab({
         <div className="inline-flex items-center gap-1 p-1 bg-[#0F1629] border border-[#1E2A45] rounded-lg">
           {[
             { id: "requests" as AdminSubTab, label: "Number Requests", icon: Phone },
+            { id: "flagged" as AdminSubTab, label: "Bad Numbers", icon: Flag },
             { id: "users" as AdminSubTab, label: "Users & Allocation", icon: Users },
             { id: "billing" as AdminSubTab, label: "Billing & Deposits", icon: Wallet },
             { id: "apilogs" as AdminSubTab, label: "API Logs", icon: ScrollText },
@@ -840,6 +878,16 @@ export function AdminTab({
       {/* ---------------- NUMBER REQUESTS SUB-TAB ---------------- */}
       {subTab === "requests" && (
         <AdminNumberRequestsPanel
+          onUpdated={() => {
+            void loadUsers();
+            onSyncComplete();
+          }}
+        />
+      )}
+
+      {/* ---------------- BAD / FLAGGED NUMBERS SUB-TAB ---------------- */}
+      {subTab === "flagged" && (
+        <AdminNumberReportsPanel
           onUpdated={() => {
             void loadUsers();
             onSyncComplete();
@@ -1398,6 +1446,62 @@ export function AdminTab({
               />
             </div>
 
+            <div className="pt-4 border-t border-[#1E2A45] space-y-4">
+              <div>
+                <h3 className="text-xs font-semibold text-white">Idle Number Auto-Reclaim</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Automatically return assigned numbers to the free pool if they receive zero OTPs within the idle window.
+                </p>
+              </div>
+
+              <label className="flex items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoReclaimEnabled}
+                  onChange={(e) => setAutoReclaimEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-[#1E2A45] bg-[#090D16] accent-emerald-500"
+                />
+                <span>Enable automatic idle number reclaim</span>
+              </label>
+
+              <div>
+                <label className="block text-xs text-slate-300 mb-1.5">
+                  Reclaim window (hours with no OTP — 1 to 720)
+                </label>
+                <div className="flex flex-wrap gap-2 mb-2.5">
+                  {[
+                    { label: "6h", value: "6" },
+                    { label: "12h", value: "12" },
+                    { label: "24h", value: "24" },
+                    { label: "48h", value: "48" },
+                    { label: "72h", value: "72" },
+                    { label: "7d", value: "168" },
+                  ].map((preset) => (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => setAutoReclaimHours(preset.value)}
+                      className={`px-3 py-1.5 rounded-md text-xs font-mono border cursor-pointer ${
+                        autoReclaimHours === preset.value
+                          ? "bg-emerald-600/20 border-emerald-500/50 text-emerald-100"
+                          : "bg-[#090D16] border-[#1E2A45] text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  max={720}
+                  value={autoReclaimHours}
+                  onChange={(e) => setAutoReclaimHours(e.target.value)}
+                  className="w-full rounded-lg bg-[#090D16] border border-[#1E2A45] px-3 py-2 text-xs font-mono text-white tabular-nums focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+                />
+              </div>
+            </div>
+
             <div className="flex flex-wrap items-center gap-2.5 pt-2">
               <button
                 type="submit"
@@ -1414,11 +1518,19 @@ export function AdminTab({
               >
                 {cleaningUp ? "Cleaning..." : "Run Cleanup Now"}
               </button>
+              <button
+                type="button"
+                disabled={reclaiming}
+                onClick={handleReclaimNow}
+                className="px-4 py-2 rounded-lg text-xs font-medium text-emerald-200 bg-emerald-950/40 border border-emerald-700/60 hover:bg-emerald-900/50 disabled:opacity-60 cursor-pointer"
+              >
+                {reclaiming ? "Reclaiming..." : "Reclaim Idle Numbers Now"}
+              </button>
             </div>
           </form>
 
           <section className="lg:col-span-5 rounded-xl bg-[#0F1629] border border-[#1E2A45] p-6 space-y-4">
-            <h2 className="text-sm font-semibold text-white">Storage &amp; Expiry Status</h2>
+            <h2 className="text-sm font-semibold text-white">Storage, Expiry &amp; Reclaim Status</h2>
             <div className="grid grid-cols-2 gap-4 text-xs">
               <div className="rounded-lg bg-[#090D16] border border-[#1E2A45] p-3.5">
                 <p className="text-slate-500">Stored OTPs</p>
@@ -1444,8 +1556,20 @@ export function AdminTab({
                   {retention?.stats.expiringLogsCount.toLocaleString() ?? 0}
                 </p>
               </div>
+              <div className="rounded-lg bg-[#090D16] border border-[#1E2A45] p-3.5">
+                <p className="text-slate-500">Idle Numbers Due</p>
+                <p className="mt-1 text-lg font-mono font-semibold text-emerald-300 tabular-nums">
+                  {retention?.stats.reclaimDueCount?.toLocaleString() ?? 0}
+                </p>
+              </div>
+              <div className="rounded-lg bg-[#090D16] border border-[#1E2A45] p-3.5">
+                <p className="text-slate-500">Total Reclaimed</p>
+                <p className="mt-1 text-lg font-mono font-semibold text-blue-300 tabular-nums">
+                  {retention?.settings.totalReclaimedCount?.toLocaleString() ?? 0}
+                </p>
+              </div>
             </div>
-            <div className="pt-2 border-t border-[#1E2A45] text-xs text-slate-400 space-y-1">
+            <div className="pt-2 border-t border-[#1E2A45] text-xs text-slate-400 space-y-1.5">
               <p>
                 Last cleanup:{" "}
                 <span className="text-slate-200 font-mono tabular-nums">
@@ -1458,6 +1582,19 @@ export function AdminTab({
                 <p className="text-slate-500">
                   Removed {retention.settings.lastPurgedMessages} messages &amp;{" "}
                   {retention.settings.lastPurgedLogs} API logs in last run.
+                </p>
+              )}
+              <p>
+                Last reclaim:{" "}
+                <span className="text-slate-200 font-mono tabular-nums">
+                  {retention?.settings.lastReclaimAt
+                    ? formatDateTime(retention.settings.lastReclaimAt)
+                    : "Never"}
+                </span>
+              </p>
+              {retention?.settings.lastReclaimAt && (
+                <p className="text-slate-500">
+                  Reclaimed {retention.settings.lastReclaimedCount ?? 0} idle number(s) in last run.
                 </p>
               )}
             </div>

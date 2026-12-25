@@ -111,6 +111,16 @@ export function OverviewTab({
 }: OverviewTabProps) {
   const [copiedRange, setCopiedRange] = useState<string | null>(null);
   const [panelView, setPanelView] = useState<"feed" | "system">("feed");
+  const [rangeSort, setRangeSort] = useState<"active" | "rate">("rate");
+
+  const RANGE_RATE_BADGE: Record<string, string> = {
+    none: "bg-slate-800/80 border-slate-700/70 text-slate-400",
+    very_low: "bg-red-950/60 border-red-700/70 text-red-300",
+    low: "bg-orange-950/50 border-orange-700/60 text-orange-300",
+    medium: "bg-blue-950/50 border-blue-700/60 text-blue-300",
+    good: "bg-emerald-950/50 border-emerald-700/60 text-emerald-300",
+    high: "bg-violet-950/50 border-violet-700/60 text-violet-300",
+  };
 
   async function copyRange(rangeName: string) {
     try {
@@ -679,32 +689,55 @@ export function OverviewTab({
 
       {/* Active Working Ranges (Hot Ranges) */}
       <section className="rounded-xl bg-[#0F1629] border border-[#1E2A45] overflow-hidden">
-        <div className="px-6 py-4 border-b border-[#1E2A45] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="px-6 py-4 border-b border-[#1E2A45] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Flame className="h-4 w-4 text-amber-400 shrink-0" />
             <div>
               <h2 className="text-sm font-semibold text-white">Active Working Ranges</h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Copy any busy range and request numbers from admin — OTP codes stay strictly private per account.
+                Live success-rate ranking so you can copy the best-performing ranges and request numbers.
               </p>
             </div>
           </div>
-          {onRequestRange && (
-            <button
-              type="button"
-              onClick={() => onRequestRange("")}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-violet-600 hover:from-blue-500 hover:to-violet-500 px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Send className="h-3.5 w-3.5" />
-              <span>Request Numbers</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <div className="inline-flex items-center gap-1 p-0.5 bg-[#090D16] border border-[#1E2A45] rounded-lg text-[11px]">
+              <button
+                type="button"
+                onClick={() => setRangeSort("rate")}
+                className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                  rangeSort === "rate" ? "bg-[#19233D] text-white" : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Highest Rate
+              </button>
+              <button
+                type="button"
+                onClick={() => setRangeSort("active")}
+                className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                  rangeSort === "active" ? "bg-[#19233D] text-white" : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Most Active
+              </button>
+            </div>
+            {onRequestRange && (
+              <button
+                type="button"
+                onClick={() => onRequestRange("")}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-violet-600 hover:from-blue-500 hover:to-violet-500 px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>Request Numbers</span>
+              </button>
+            )}
+          </div>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-[#1E2A45] text-xs font-medium text-slate-400">
                 <th className="py-3 px-6">Range</th>
+                <th className="py-3 px-4 whitespace-nowrap">Success Rate</th>
                 <th className="py-3 px-4 text-right whitespace-nowrap">1h / 24h Traffic</th>
                 <th className="py-3 px-4 text-right whitespace-nowrap">Free</th>
                 <th className="py-3 px-4">Top Services</th>
@@ -713,15 +746,49 @@ export function OverviewTab({
             </thead>
             <tbody className="divide-y divide-[#18233D] text-xs">
               {data?.hotRanges && data.hotRanges.length > 0 ? (
-                data.hotRanges.slice(0, 8).map((r) => (
+                [...data.hotRanges]
+                  .sort((a, b) => {
+                    if (rangeSort === "rate") {
+                      if ((b.successRatePct ?? 0) !== (a.successRatePct ?? 0)) {
+                        return (b.successRatePct ?? 0) - (a.successRatePct ?? 0);
+                      }
+                      if ((b.numbersWithOtpCount ?? 0) !== (a.numbersWithOtpCount ?? 0)) {
+                        return (b.numbersWithOtpCount ?? 0) - (a.numbersWithOtpCount ?? 0);
+                      }
+                    }
+                    if (b.messages1h !== a.messages1h) return b.messages1h - a.messages1h;
+                    return b.messages24h - a.messages24h;
+                  })
+                  .slice(0, 8)
+                  .map((r, idx) => (
                   <tr key={r.rangeName} className="hover:bg-[#141E36]/60 transition-colors">
                     <td className="py-3 px-6 font-medium text-white whitespace-nowrap">
-                      {r.rangeName}
+                      <span className="inline-flex items-center gap-2">
+                        <span className="text-[10px] font-mono text-slate-500">#{idx + 1}</span>
+                        <span>{r.rangeName}</span>
+                      </span>
                       {r.lastMessageAt && (
                         <p className="text-[11px] text-slate-500 font-normal">
                           Active {formatRelativeTime(r.lastMessageAt)}
                         </p>
                       )}
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-semibold text-white tabular-nums">
+                          {(r.successRatePct ?? 0).toFixed(1)}%
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                            RANGE_RATE_BADGE[r.successTier || "none"]
+                          }`}
+                        >
+                          {r.successLabel || "No Data"}
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-slate-500 font-mono tabular-nums mt-0.5">
+                        {r.numbersWithOtpCount ?? 0}/{r.numberCount || r.numbersWithOtpCount || 0} active
+                      </p>
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
                       <span className="text-emerald-300">{r.messages1h}</span>
@@ -769,7 +836,7 @@ export function OverviewTab({
                 ))
               ) : (
                 <tr>
-                  <td colSpan={5} className="py-8 px-6 text-center text-slate-500">
+                  <td colSpan={6} className="py-8 px-6 text-center text-slate-500">
                     No active working ranges detected yet. Ranges will appear here as live traffic flows in.
                   </td>
                 </tr>

@@ -41,6 +41,8 @@ interface StoredUser {
   allocationMode: AllocationMode;
   allowedRanges: string[];
   allowedNumbers: string[];
+  assignedNumberAt?: Record<string, string>;
+  numberMeta?: Record<string, UserNumberMeta>;
   // Reseller
   isReseller: boolean;
   parentResellerId: string | null;
@@ -50,6 +52,31 @@ interface StoredUser {
   twoFactorPendingSecret: string | null;
   // Per-user OTP alerts
   alertSettings: StoredAlertSettings;
+}
+
+interface UserNumberMeta {
+  tag?: string;
+  note?: string;
+  flagged?: boolean;
+  flagReason?: string;
+  flaggedAt?: string | null;
+  updatedAt: string;
+}
+
+interface NumberFlagReport {
+  id: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  number: string;
+  rangeName: string;
+  reason: string;
+  note: string;
+  status: "pending" | "dismissed" | "removed";
+  adminNote: string;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
 }
 
 interface StoredAlertSettings {
@@ -156,6 +183,11 @@ interface RetentionSettings {
   lastCleanupAt: string | null;
   lastPurgedMessages: number;
   lastPurgedLogs: number;
+  autoReclaimEnabled: boolean;
+  autoReclaimHours: number;
+  lastReclaimAt: string | null;
+  lastReclaimedCount: number;
+  totalReclaimedCount: number;
 }
 
 interface ActivityEvent {
@@ -281,6 +313,10 @@ interface HotRangeItem {
   messages1h: number;
   messages24h: number;
   otps24h: number;
+  numbersWithOtpCount: number;
+  successRatePct: number;
+  successTier: "none" | "very_low" | "low" | "medium" | "good" | "high";
+  successLabel: string;
   topSources: string[];
   lastMessageAt: string | null;
 }
@@ -307,6 +343,7 @@ interface StoreData {
   billingTransactions: BillingTransaction[];
   depositRequests: DepositRequest[];
   numberRequests: NumberRequest[];
+  numberReports: NumberFlagReport[];
   retentionSettings: RetentionSettings;
   activity: ActivityEvent[];
   webhookLogs: WebhookLogEntry[];
@@ -564,6 +601,7 @@ function defaultStore(): StoreData {
     billingTransactions: [],
     depositRequests: [],
     numberRequests: [],
+    numberReports: [],
     retentionSettings: {
       autoCleanupEnabled: false,
       otpExpiryMinutes: 1440,
@@ -571,6 +609,11 @@ function defaultStore(): StoreData {
       lastCleanupAt: null,
       lastPurgedMessages: 0,
       lastPurgedLogs: 0,
+      autoReclaimEnabled: false,
+      autoReclaimHours: 24,
+      lastReclaimAt: null,
+      lastReclaimedCount: 0,
+      totalReclaimedCount: 0,
     },
     activity: [],
     liveFeed: [],
@@ -624,6 +667,36 @@ function normalizeUserRecord(raw: StoredUser): StoredUser {
     allowedNumbers: Array.isArray(raw.allowedNumbers)
       ? raw.allowedNumbers.map((s) => String(s || "").trim()).filter(Boolean)
       : [],
+    assignedNumberAt:
+      raw.assignedNumberAt && typeof raw.assignedNumberAt === "object" && !Array.isArray(raw.assignedNumberAt)
+        ? Object.fromEntries(
+            Object.entries(raw.assignedNumberAt as Record<string, unknown>)
+              .filter(([k, v]) => k && typeof v === "string" && !Number.isNaN(Date.parse(v)))
+              .map(([k, v]) => [normalizeDigits(k) || k, String(v)])
+          )
+        : {},
+    numberMeta:
+      raw.numberMeta && typeof raw.numberMeta === "object" && !Array.isArray(raw.numberMeta)
+        ? Object.fromEntries(
+            Object.entries(raw.numberMeta as Record<string, unknown>)
+              .filter(([k, v]) => k && v && typeof v === "object")
+              .map(([k, v]) => {
+                const rec = v as Record<string, unknown>;
+                const digits = normalizeDigits(k) || k;
+                return [
+                  digits,
+                  {
+                    tag: typeof rec.tag === "string" ? rec.tag.trim().slice(0, 40) : "",
+                    note: typeof rec.note === "string" ? rec.note.trim().slice(0, 240) : "",
+                    flagged: Boolean(rec.flagged),
+                    flagReason: typeof rec.flagReason === "string" ? rec.flagReason.trim().slice(0, 120) : "",
+                    flaggedAt: typeof rec.flaggedAt === "string" ? rec.flaggedAt : null,
+                    updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : new Date().toISOString(),
+                  },
+                ];
+              })
+          )
+        : {},
     isReseller: Boolean(raw.isReseller),
     parentResellerId: typeof raw.parentResellerId === "string" && raw.parentResellerId ? raw.parentResellerId : null,
     twoFactorEnabled: Boolean(raw.twoFactorEnabled && raw.twoFactorSecret),
@@ -683,6 +756,7 @@ function loadStore(): StoreData {
       billingTransactions: Array.isArray(parsed.billingTransactions) ? parsed.billingTransactions : [],
       depositRequests: Array.isArray(parsed.depositRequests) ? parsed.depositRequests : [],
       numberRequests: Array.isArray(parsed.numberRequests) ? parsed.numberRequests : [],
+      numberReports: Array.isArray(parsed.numberReports) ? parsed.numberReports : [],
       retentionSettings: {
         ...base.retentionSettings,
         ...(parsed.retentionSettings || {}),
@@ -1342,6 +1416,106 @@ function serializeMessageForDashboard(m: MessageRecord) {
   };
 }
 
+function buildLatestOtpByDigits(): Map<string, number> {
+  const latest = new Map<string, number>();
+  for (const m of store.messages) {
+    if (!m.otpCode) continue;
+    const digits = normalizeDigits(m.number);
+    if (!digits) continue;
+    const ts = Date.parse(m.received_at);
+    if (!Number.isNaN(ts) && ts > (latest.get(digits) || 0)) {
+      latest.set(digits, ts);
+    }
+  }
+  return latest;
+}
+
+function getReclaimDueCount(reclaimHours?: number): number {
+  const hrs = Math.max(1, Number(reclaimHours ?? store.retentionSettings.autoReclaimHours) || 24);
+  const thresholdMs = hrs * 60 * 60 * 1000;
+  const now = Date.now();
+  const latestOtp = buildLatestOtpByDigits();
+  let due = 0;
+
+  for (const u of store.users) {
+    if (u.role === "admin" || u.allowedNumbers.length === 0) continue;
+    const fallbackIso = u.lastActiveAt || u.createdAt;
+    for (const num of u.allowedNumbers) {
+      const digits = normalizeDigits(num);
+      if (!digits) continue;
+      const assignedIso = u.assignedNumberAt?.[digits] || fallbackIso;
+      const assignedMs = Date.parse(assignedIso);
+      if (Number.isNaN(assignedMs) || now - assignedMs < thresholdMs) continue;
+      const lastOtpMs = latestOtp.get(digits) || 0;
+      if (lastOtpMs < assignedMs) due += 1;
+    }
+  }
+  return due;
+}
+
+function runAutoReclaim(force = false): { reclaimedCount: number; affectedUsers: number } {
+  if (!force && !store.retentionSettings.autoReclaimEnabled) {
+    return { reclaimedCount: 0, affectedUsers: 0 };
+  }
+  const hrs = Math.max(1, Number(store.retentionSettings.autoReclaimHours) || 24);
+  const thresholdMs = hrs * 60 * 60 * 1000;
+  const now = Date.now();
+  const latestOtp = buildLatestOtpByDigits();
+  let reclaimedCount = 0;
+  let affectedUsers = 0;
+
+  for (const u of store.users) {
+    if (u.role === "admin" || u.allowedNumbers.length === 0) continue;
+    const fallbackIso = u.lastActiveAt || u.createdAt;
+    const kept: string[] = [];
+    let removedForUser = 0;
+
+    for (const num of u.allowedNumbers) {
+      const digits = normalizeDigits(num);
+      if (!digits) {
+        kept.push(num);
+        continue;
+      }
+      const assignedIso = u.assignedNumberAt?.[digits] || fallbackIso;
+      const assignedMs = Date.parse(assignedIso);
+      const isIdle = !Number.isNaN(assignedMs) && now - assignedMs >= thresholdMs;
+      const lastOtpMs = latestOtp.get(digits) || 0;
+      if (isIdle && lastOtpMs < assignedMs) {
+        removedForUser += 1;
+        reclaimedCount += 1;
+        if (u.assignedNumberAt && digits in u.assignedNumberAt) {
+          delete u.assignedNumberAt[digits];
+        }
+      } else {
+        kept.push(num);
+      }
+    }
+
+    if (removedForUser > 0) {
+      u.allowedNumbers = kept;
+      affectedUsers += 1;
+    }
+  }
+
+  store.retentionSettings.lastReclaimAt = new Date(now).toISOString();
+  store.retentionSettings.lastReclaimedCount = reclaimedCount;
+  store.retentionSettings.totalReclaimedCount =
+    (Number(store.retentionSettings.totalReclaimedCount) || 0) + reclaimedCount;
+
+  if (reclaimedCount > 0 || force) {
+    persistStoreImmediate();
+    if (reclaimedCount > 0) {
+      pushActivity({
+        type: "system",
+        title: "Idle numbers reclaimed",
+        detail: `Auto-reclaimed ${reclaimedCount} idle number(s) from ${affectedUsers} user(s) back to the free pool (>${hrs}h with no OTP)`,
+      });
+      broadcastOverviewToClients();
+    }
+  }
+  return { reclaimedCount, affectedUsers };
+}
+
 function getRetentionStats() {
   const now = Date.now();
   const msgMins = Number(store.retentionSettings.otpExpiryMinutes) || 0;
@@ -1367,6 +1541,7 @@ function getRetentionStats() {
     expiringMessagesCount,
     totalApiLogs: store.apiLogs.length,
     expiringLogsCount,
+    reclaimDueCount: getReclaimDueCount(),
   };
 }
 
@@ -1472,7 +1647,19 @@ function getAssignedNumbersSet(excludeUserId?: string): Set<string> {
   return assigned;
 }
 
-function buildHotRangesData(limit = 25): HotRangeItem[] {
+function classifyRangeSuccess(
+  pct: number,
+  hasData: boolean
+): { tier: HotRangeItem["successTier"]; label: string } {
+  if (!hasData) return { tier: "none", label: "No Data" };
+  if (pct >= 50) return { tier: "high", label: "High" };
+  if (pct >= 30) return { tier: "good", label: "Good" };
+  if (pct >= 15) return { tier: "medium", label: "Medium" };
+  if (pct >= 5) return { tier: "low", label: "Low" };
+  return { tier: "very_low", label: "Very Low" };
+}
+
+function buildHotRangesData(limit = 25, sortBy: "active" | "rate" = "active"): HotRangeItem[] {
   const now = Date.now();
   const cutoff1h = now - 60 * 60 * 1000;
   const cutoff24h = now - 24 * 60 * 60 * 1000;
@@ -1483,6 +1670,8 @@ function buildHotRangesData(limit = 25): HotRangeItem[] {
     {
       rangeName: string;
       numbers: Set<string>;
+      msgNumbers: Set<string>;
+      otpNumbers: Set<string>;
       unassigned: number;
       messages1h: number;
       messages24h: number;
@@ -1500,6 +1689,8 @@ function buildHotRangesData(limit = 25): HotRangeItem[] {
       entry = {
         rangeName: clean,
         numbers: new Set(),
+        msgNumbers: new Set(),
+        otpNumbers: new Set(),
         unassigned: 0,
         messages1h: 0,
         messages24h: 0,
@@ -1523,6 +1714,11 @@ function buildHotRangesData(limit = 25): HotRangeItem[] {
 
   for (const m of store.messages) {
     const entry = ensureEntry(m.range_name);
+    const digits = normalizeDigits(m.number) || m.number.trim();
+    if (digits) {
+      entry.msgNumbers.add(digits);
+      if (m.otpCode) entry.otpNumbers.add(digits);
+    }
     const ts = Date.parse(m.received_at);
     if (!Number.isNaN(ts)) {
       if (ts > entry.lastMessageMs) entry.lastMessageMs = ts;
@@ -1539,27 +1735,53 @@ function buildHotRangesData(limit = 25): HotRangeItem[] {
     }
   }
 
-  return Array.from(map.values())
-    .sort((a, b) => {
-      if (b.messages1h !== a.messages1h) return b.messages1h - a.messages1h;
-      if (b.messages24h !== a.messages24h) return b.messages24h - a.messages24h;
-      if (b.lastMessageMs !== a.lastMessageMs) return b.lastMessageMs - a.lastMessageMs;
-      return b.numbers.size - a.numbers.size;
-    })
-    .slice(0, Math.max(1, limit))
-    .map((entry) => ({
-      rangeName: entry.rangeName,
-      numberCount: entry.numbers.size,
-      unassignedCount: entry.unassigned,
-      messages1h: entry.messages1h,
-      messages24h: entry.messages24h,
-      otps24h: entry.otps24h,
-      topSources: Array.from(entry.sources.entries())
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 3)
-        .map(([src]) => src),
-      lastMessageAt: entry.lastMessageMs > 0 ? new Date(entry.lastMessageMs).toISOString() : null,
-    }));
+  const enriched = Array.from(map.values()).map((entry) => {
+    const denominator = entry.numbers.size > 0 ? entry.numbers.size : entry.msgNumbers.size;
+    const numbersWithOtpCount = entry.otpNumbers.size;
+    const successRatePct =
+      denominator > 0
+        ? Math.min(100, Math.round((numbersWithOtpCount / denominator) * 1000) / 10)
+        : 0;
+    const hasData = denominator > 0 && (entry.msgNumbers.size > 0 || entry.messages24h > 0);
+    const { tier, label } = classifyRangeSuccess(successRatePct, hasData);
+    return {
+      entry,
+      numbersWithOtpCount,
+      successRatePct,
+      successTier: tier,
+      successLabel: label,
+    };
+  });
+
+  enriched.sort((a, b) => {
+    if (sortBy === "rate") {
+      if (b.successRatePct !== a.successRatePct) return b.successRatePct - a.successRatePct;
+      if (b.numbersWithOtpCount !== a.numbersWithOtpCount) return b.numbersWithOtpCount - a.numbersWithOtpCount;
+    }
+    if (b.entry.messages1h !== a.entry.messages1h) return b.entry.messages1h - a.entry.messages1h;
+    if (b.entry.messages24h !== a.entry.messages24h) return b.entry.messages24h - a.entry.messages24h;
+    if (b.successRatePct !== a.successRatePct) return b.successRatePct - a.successRatePct;
+    if (b.entry.lastMessageMs !== a.entry.lastMessageMs) return b.entry.lastMessageMs - a.entry.lastMessageMs;
+    return b.entry.numbers.size - a.entry.numbers.size;
+  });
+
+  return enriched.slice(0, Math.max(1, limit)).map(({ entry, numbersWithOtpCount, successRatePct, successTier, successLabel }) => ({
+    rangeName: entry.rangeName,
+    numberCount: entry.numbers.size,
+    unassignedCount: entry.unassigned,
+    messages1h: entry.messages1h,
+    messages24h: entry.messages24h,
+    otps24h: entry.otps24h,
+    numbersWithOtpCount,
+    successRatePct,
+    successTier,
+    successLabel,
+    topSources: Array.from(entry.sources.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([src]) => src),
+    lastMessageAt: entry.lastMessageMs > 0 ? new Date(entry.lastMessageMs).toISOString() : null,
+  }));
 }
 
 function broadcastEvent(event: string, data: unknown, adminOnly = false): void {
@@ -2448,10 +2670,11 @@ function restartPoller(): void {
 
 restartPoller();
 
-// Background OTP & API log auto-expiry cleanup every 60 seconds
+// Background OTP & API log auto-expiry cleanup + idle number auto-reclaim every 60 seconds
 setInterval(() => {
   try {
     runAutoExpiryCleanup(false);
+    runAutoReclaim(false);
   } catch {
     // ignore background cleanup error
   }
@@ -3157,21 +3380,66 @@ app.get("/api/dashboard/overview", requireAuth, (req: Request, res: Response) =>
   res.json({ success: true, ...buildOverviewData(req.authUser!) });
 });
 
+function enrichNumbersWithUserMeta(user: StoredUser, list: NumberRecord[]) {
+  const metaMap = user.numberMeta || {};
+  const otpCounts = new Map<string, number>();
+  for (const m of store.messages) {
+    if (!m.otpCode) continue;
+    const d = normalizeDigits(m.number) || m.number;
+    otpCounts.set(d, (otpCounts.get(d) || 0) + 1);
+  }
+  return list.map((n) => {
+    const digits = normalizeDigits(n.number) || n.number;
+    const meta = metaMap[digits];
+    return {
+      ...n,
+      otp_count: otpCounts.get(digits) || 0,
+      tag: meta?.tag || "",
+      note: meta?.note || "",
+      flagged: Boolean(meta?.flagged),
+      flagReason: meta?.flagReason || "",
+      flaggedAt: meta?.flaggedAt || null,
+    };
+  });
+}
+
+function getUserAvailableTags(user: StoredUser): string[] {
+  const tags = new Set<string>();
+  const metaMap = user.numberMeta || {};
+  for (const m of Object.values(metaMap)) {
+    if (m?.tag && m.tag.trim()) tags.add(m.tag.trim());
+  }
+  return Array.from(tags).sort((a, b) => a.localeCompare(b));
+}
+
+function filterEnrichedNumbers(
+  user: StoredUser,
+  opts: { search?: string; tag?: string; flaggedOnly?: boolean }
+) {
+  const search = (opts.search || "").trim().toLowerCase();
+  const tag = (opts.tag || "").trim().toLowerCase();
+  const flaggedOnly = Boolean(opts.flaggedOnly);
+  const enriched = enrichNumbersWithUserMeta(user, filterNumbersForUser(user, store.numbers));
+  return enriched.filter((n) => {
+    if (search) {
+      const hay = `${n.number} ${n.range_name} ${n.tag || ""} ${n.note || ""} ${n.flagReason || ""}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    if (tag && (n.tag || "").toLowerCase() !== tag) return false;
+    if (flaggedOnly && !n.flagged) return false;
+    return true;
+  });
+}
+
 app.get("/api/dashboard/numbers", requireAuth, (req: Request, res: Response) => {
   const user = req.authUser!;
-  const search = String(req.query.search || "").trim().toLowerCase();
+  const search = String(req.query.search || "").trim();
+  const tag = String(req.query.tag || "").trim();
+  const flaggedOnly = req.query.flagged === "1" || req.query.flagged === "true";
   const page = Math.max(1, Number(req.query.page) || 1);
   const perPage = Math.min(100, Math.max(1, Number(req.query.per_page) || 25));
 
-  const scoped = filterNumbersForUser(user, store.numbers);
-  const filtered = search
-    ? scoped.filter(
-        (n) =>
-          n.number.toLowerCase().includes(search) ||
-          n.range_name.toLowerCase().includes(search)
-      )
-    : scoped;
-
+  const filtered = filterEnrichedNumbers(user, { search, tag, flaggedOnly });
   const total = filtered.length;
   const lastPage = Math.max(1, Math.ceil(total / perPage));
   const safePage = Math.min(page, lastPage);
@@ -3180,6 +3448,8 @@ app.get("/api/dashboard/numbers", requireAuth, (req: Request, res: Response) => 
   res.json({
     success: true,
     data: slice,
+    availableTags: getUserAvailableTags(user),
+    flaggedCount: enrichNumbersWithUserMeta(user, filterNumbersForUser(user, store.numbers)).filter((n) => n.flagged).length,
     allocation: {
       mode: user.allocationMode,
       allowedRanges: user.allowedRanges,
@@ -3187,6 +3457,212 @@ app.get("/api/dashboard/numbers", requireAuth, (req: Request, res: Response) => 
     },
     pagination: { current_page: safePage, per_page: perPage, total, last_page: lastPage },
   });
+});
+
+app.put("/api/dashboard/numbers/meta", requireAuth, (req: Request, res: Response) => {
+  const user = req.authUser!;
+  const rawNumber = String(req.body?.number || "").trim();
+  const digits = normalizeDigits(rawNumber);
+  if (!digits) {
+    res.status(400).json({ success: false, error: { code: "INVALID_NUMBER", message: "Valid phone number is required." } });
+    return;
+  }
+
+  const matched = store.numbers.find((n) => (normalizeDigits(n.number) || n.number) === digits);
+  const rangeName = matched?.range_name || String(req.body?.rangeName || "").trim() || "General";
+  if (!canUserAccessNumber(user, matched?.number || rawNumber, rangeName)) {
+    res.status(403).json({ success: false, error: { code: "FORBIDDEN", message: "You do not have access to this number." } });
+    return;
+  }
+
+  if (!user.numberMeta) user.numberMeta = {};
+  const existing = user.numberMeta[digits] || { updatedAt: new Date().toISOString() };
+  const nowIso = new Date().toISOString();
+
+  const nextTag =
+    req.body?.tag !== undefined ? String(req.body.tag || "").trim().slice(0, 40) : existing.tag || "";
+  const nextNote =
+    req.body?.note !== undefined ? String(req.body.note || "").trim().slice(0, 240) : existing.note || "";
+  const nextFlagged =
+    typeof req.body?.flagged === "boolean" ? req.body.flagged : Boolean(existing.flagged);
+  const nextReason =
+    req.body?.flagReason !== undefined
+      ? String(req.body.flagReason || "").trim().slice(0, 120)
+      : existing.flagReason || "";
+
+  const updatedMeta: UserNumberMeta = {
+    tag: nextTag,
+    note: nextNote,
+    flagged: nextFlagged,
+    flagReason: nextFlagged ? nextReason || "Not receiving OTP" : "",
+    flaggedAt: nextFlagged ? existing.flaggedAt || nowIso : null,
+    updatedAt: nowIso,
+  };
+
+  if (!updatedMeta.tag && !updatedMeta.note && !updatedMeta.flagged) {
+    delete user.numberMeta[digits];
+  } else {
+    user.numberMeta[digits] = updatedMeta;
+  }
+
+  // Sync admin review queue for bad/flagged numbers
+  const pendingIdx = store.numberReports.findIndex(
+    (r) => r.userId === user.id && normalizeDigits(r.number) === digits && r.status === "pending"
+  );
+  if (nextFlagged) {
+    const cleanNum = matched?.number || rawNumber;
+    if (pendingIdx >= 0) {
+      store.numberReports[pendingIdx].reason = updatedMeta.flagReason || "Not receiving OTP";
+      store.numberReports[pendingIdx].note = updatedMeta.note || "";
+    } else {
+      store.numberReports.unshift({
+        id: `nrep_${crypto.randomUUID().slice(0, 10)}`,
+        userId: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        number: cleanNum,
+        rangeName,
+        reason: updatedMeta.flagReason || "Not receiving OTP",
+        note: updatedMeta.note || "",
+        status: "pending",
+        adminNote: "",
+        reviewedBy: null,
+        reviewedAt: null,
+        createdAt: nowIso,
+      });
+      if (store.numberReports.length > 1000) {
+        store.numberReports = store.numberReports.slice(0, 1000);
+      }
+      pushActivity({
+        type: "system",
+        title: "Bad number reported",
+        detail: `${user.username} flagged ${cleanNum} (${rangeName}): ${updatedMeta.flagReason || "Not receiving OTP"}`,
+      });
+    }
+  } else if (pendingIdx >= 0) {
+    store.numberReports.splice(pendingIdx, 1);
+  }
+
+  persistStoreImmediate();
+  res.json({
+    success: true,
+    number: matched?.number || rawNumber,
+    meta: updatedMeta,
+    availableTags: getUserAvailableTags(user),
+  });
+});
+
+app.get("/api/dashboard/numbers/export", requireAuth, (req: Request, res: Response) => {
+  const user = req.authUser!;
+  const format = String(req.query.format || "csv").toLowerCase() === "txt" ? "txt" : "csv";
+  const search = String(req.query.search || "").trim();
+  const tag = String(req.query.tag || "").trim();
+  const flaggedOnly = req.query.flagged === "1" || req.query.flagged === "true";
+
+  const rows = filterEnrichedNumbers(user, { search, tag, flaggedOnly });
+  if (format === "txt") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="my-numbers.txt"');
+    res.send(rows.map((n) => n.number).join("\n"));
+    return;
+  }
+
+  const header = ["Number", "Range", "OTPs", "Service Tag", "Note", "Flagged", "Flag Reason", "Assigned At"];
+  const csvLines = rows.map((n) =>
+    [
+      n.number,
+      n.range_name,
+      n.otp_count ?? 0,
+      n.tag || "",
+      n.note || "",
+      n.flagged ? "yes" : "no",
+      n.flagReason || "",
+      n.assigned_at || "",
+    ]
+      .map(sanitizeCsvCell)
+      .join(",")
+  );
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", 'attachment; filename="my-numbers.csv"');
+  res.send([header.join(","), ...csvLines].join("\n"));
+});
+
+// Admin: Flagged / Bad Number Reports Review
+app.get("/api/admin/number-reports", requireAdmin, (_req: Request, res: Response) => {
+  const sorted = [...store.numberReports].sort((a, b) => {
+    if (a.status === "pending" && b.status !== "pending") return -1;
+    if (b.status === "pending" && a.status !== "pending") return 1;
+    return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+  });
+  res.json({
+    success: true,
+    reports: sorted,
+    pendingCount: sorted.filter((r) => r.status === "pending").length,
+  });
+});
+
+app.post("/api/admin/number-reports/:id/review", requireAdmin, (req: Request, res: Response) => {
+  const report = store.numberReports.find((r) => r.id === req.params.id);
+  if (!report) {
+    res.status(404).json({ success: false, error: { code: "NOT_FOUND", message: "Report not found." } });
+    return;
+  }
+  const action = String(req.body?.action || "").trim();
+  const adminNote = String(req.body?.adminNote || "").trim().slice(0, 240);
+  if (!["dismiss", "remove_user", "remove_global"].includes(action)) {
+    res.status(400).json({ success: false, error: { code: "INVALID_ACTION", message: "Invalid review action." } });
+    return;
+  }
+
+  const digits = normalizeDigits(report.number);
+  const nowIso = new Date().toISOString();
+
+  if (action === "dismiss") {
+    report.status = "dismissed";
+  } else if (action === "remove_user") {
+    const targetUser = store.users.find((u) => u.id === report.userId);
+    if (targetUser) {
+      targetUser.allowedNumbers = targetUser.allowedNumbers.filter((n) => normalizeDigits(n) !== digits);
+      if (targetUser.assignedNumberAt && digits) delete targetUser.assignedNumberAt[digits];
+      if (targetUser.numberMeta && digits) delete targetUser.numberMeta[digits];
+    }
+    report.status = "removed";
+  } else if (action === "remove_global") {
+    store.numbers = store.numbers.filter((n) => (normalizeDigits(n.number) || n.number) !== digits);
+    for (const u of store.users) {
+      u.allowedNumbers = u.allowedNumbers.filter((n) => normalizeDigits(n) !== digits);
+      if (u.assignedNumberAt && digits) delete u.assignedNumberAt[digits];
+      if (u.numberMeta && digits) delete u.numberMeta[digits];
+    }
+    // Resolve any other pending reports for this same number
+    for (const r of store.numberReports) {
+      if (normalizeDigits(r.number) === digits && r.status === "pending") {
+        r.status = "removed";
+        r.reviewedBy = req.authUser!.username;
+        r.reviewedAt = nowIso;
+      }
+    }
+    report.status = "removed";
+  }
+
+  report.adminNote = adminNote;
+  report.reviewedBy = req.authUser!.username;
+  report.reviewedAt = nowIso;
+
+  persistStoreImmediate();
+  broadcastOverviewToClients();
+  pushActivity({
+    type: "system",
+    title: action === "dismiss" ? "Number report dismissed" : "Reported bad number removed",
+    detail:
+      action === "dismiss"
+        ? `Dismissed report for ${report.number}`
+        : action === "remove_user"
+        ? `Removed ${report.number} from ${report.username}'s allocation`
+        : `Deleted ${report.number} globally from pool and all users`,
+  });
+
+  res.json({ success: true, report });
 });
 
 app.get("/api/dashboard/messages", requireAuth, (req: Request, res: Response) => {
@@ -3580,8 +4056,9 @@ function getAvailableNumbersForRange(rangeName: string, targetUserId: string, ex
   });
 }
 
-app.get("/api/dashboard/hot-ranges", requireAuth, (_req: Request, res: Response) => {
-  res.json({ success: true, ranges: buildHotRangesData(50) });
+app.get("/api/dashboard/hot-ranges", requireAuth, (req: Request, res: Response) => {
+  const sortBy = req.query.sort === "rate" ? "rate" : "active";
+  res.json({ success: true, ranges: buildHotRangesData(50, sortBy) });
 });
 
 // Privacy-safe, white-labeled Live Test Feed (masked OTP codes & phone numbers, zero account info)
@@ -3753,10 +4230,18 @@ app.post("/api/admin/number-requests/:id/review", requireAdmin, (req: Request, r
     picked = pool.slice(0, approvedCount).map((n) => n.number);
   }
 
-  // Assign picked numbers strictly to this user
+  // Assign picked numbers strictly to this user and stamp assignment times
   targetUser.allocationMode = "restricted";
   const merged = new Set(targetUser.allowedNumbers);
-  for (const num of picked) merged.add(num);
+  const assignNowIso = new Date().toISOString();
+  if (!targetUser.assignedNumberAt) targetUser.assignedNumberAt = {};
+  for (const num of picked) {
+    merged.add(num);
+    const digits = normalizeDigits(num);
+    if (digits && !targetUser.assignedNumberAt[digits]) {
+      targetUser.assignedNumberAt[digits] = assignNowIso;
+    }
+  }
   targetUser.allowedNumbers = Array.from(merged).slice(0, 2000);
 
   request.status = "approved";
@@ -3782,7 +4267,8 @@ app.get("/api/v1/hot-ranges", requireUserApiKey, (req: Request, res: Response) =
   const startedAtMs = Date.now();
   const user = req.authUser!;
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
-  const ranges = buildHotRangesData(limit);
+  const sortBy = req.query.sort === "rate" ? "rate" : "active";
+  const ranges = buildHotRangesData(limit, sortBy);
   recordUserApiUsage(user, "/api/v1/hot-ranges", 200, 0);
   recordDetailedApiLog({ user, req, statusCode: 200, otpsReturned: 0, startedAtMs });
   res.json({ success: true, data: ranges });
@@ -4250,13 +4736,24 @@ app.patch("/api/admin/users/:id", requireAdmin, (req: Request, res: Response) =>
     ).slice(0, 200);
   }
   if (Array.isArray(req.body?.allowedNumbers)) {
-    user.allowedNumbers = Array.from(
+    const nextNums = Array.from(
       new Set<string>(
         req.body.allowedNumbers
           .map((s: unknown) => String(s || "").trim().slice(0, 32))
           .filter(Boolean)
       )
     ).slice(0, 500);
+    const nextMap: Record<string, string> = {};
+    const prevMap = user.assignedNumberAt || {};
+    const stampIso = new Date().toISOString();
+    for (const num of nextNums) {
+      const digits = normalizeDigits(num);
+      if (digits) {
+        nextMap[digits] = prevMap[digits] || stampIso;
+      }
+    }
+    user.allowedNumbers = nextNums;
+    user.assignedNumberAt = nextMap;
   }
   if (typeof req.body?.newPassword === "string" && req.body.newPassword.length > 0) {
     if (req.body.newPassword.length < 6) {
@@ -4707,6 +5204,20 @@ app.put("/api/admin/retention", requireAdmin, (req: Request, res: Response) => {
     }
     store.retentionSettings.apiLogExpiryHours = hrs === 0 ? 0 : Math.max(1, Math.round(hrs));
   }
+  if (typeof req.body?.autoReclaimEnabled === "boolean") {
+    store.retentionSettings.autoReclaimEnabled = req.body.autoReclaimEnabled;
+  }
+  if (req.body?.autoReclaimHours !== undefined) {
+    const hrs = Number(req.body.autoReclaimHours);
+    if (!Number.isFinite(hrs) || hrs < 1 || hrs > 720) {
+      res.status(400).json({
+        success: false,
+        error: { code: "INVALID_RECLAIM_HOURS", message: "Auto-reclaim window must be between 1 and 720 hours." },
+      });
+      return;
+    }
+    store.retentionSettings.autoReclaimHours = Math.max(1, Math.min(720, Math.round(hrs)));
+  }
   persistStoreImmediate();
   broadcastOverviewToClients();
   res.json({
@@ -4718,6 +5229,16 @@ app.put("/api/admin/retention", requireAdmin, (req: Request, res: Response) => {
 
 app.post("/api/admin/retention/cleanup", requireAdmin, (_req: Request, res: Response) => {
   const result = runAutoExpiryCleanup(true);
+  res.json({
+    success: true,
+    ...result,
+    settings: store.retentionSettings,
+    stats: getRetentionStats(),
+  });
+});
+
+app.post("/api/admin/retention/reclaim", requireAdmin, (_req: Request, res: Response) => {
+  const result = runAutoReclaim(true);
   res.json({
     success: true,
     ...result,
