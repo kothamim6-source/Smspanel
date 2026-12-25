@@ -25,6 +25,7 @@ import {
   Phone,
   Flag,
   Activity,
+  Undo2,
 } from "lucide-react";
 import { apiRequest, formatDateTime, formatRelativeTime } from "../api";
 import type {
@@ -44,6 +45,7 @@ import { AdminBackupPanel } from "./AdminBackupPanel";
 import { AdminNumberRequestsPanel } from "./AdminNumberRequestsPanel";
 import { AdminNumberReportsPanel } from "./AdminNumberReportsPanel";
 import { AdminRangeHealthPanel } from "./AdminRangeHealthPanel";
+import { AdminReturnNumbersPanel } from "./AdminReturnNumbersPanel";
 
 const PERF_BADGE_CLASS: Record<PerformanceTier, string> = {
   none: "bg-slate-800/80 text-slate-400 border-slate-700/70",
@@ -57,6 +59,7 @@ const PERF_BADGE_CLASS: Record<PerformanceTier, string> = {
 
 export type AdminSubTab =
   | "requests"
+  | "pool"
   | "flagged"
   | "health"
   | "users"
@@ -787,6 +790,7 @@ export function AdminTab({
         <div className="inline-flex items-center gap-1 p-1 bg-[#0F1629] border border-[#1E2A45] rounded-lg">
           {[
             { id: "requests" as AdminSubTab, label: "Number Requests", icon: Phone },
+            { id: "pool" as AdminSubTab, label: "Pool & Return", icon: Undo2 },
             { id: "flagged" as AdminSubTab, label: "Bad Numbers", icon: Flag },
             { id: "health" as AdminSubTab, label: "Range Health", icon: Activity },
             { id: "users" as AdminSubTab, label: "Users & Allocation", icon: Users },
@@ -882,6 +886,16 @@ export function AdminTab({
       {/* ---------------- NUMBER REQUESTS SUB-TAB ---------------- */}
       {subTab === "requests" && (
         <AdminNumberRequestsPanel
+          onUpdated={() => {
+            void loadUsers();
+            onSyncComplete();
+          }}
+        />
+      )}
+
+      {/* ---------------- NUMBER POOL & RETURN SUB-TAB ---------------- */}
+      {subTab === "pool" && (
+        <AdminReturnNumbersPanel
           onUpdated={() => {
             void loadUsers();
             onSyncComplete();

@@ -14,6 +14,7 @@ import {
   X,
   Clock,
   ShieldCheck,
+  Undo2,
 } from "lucide-react";
 import { apiRequest, downloadNumbersExport, formatDateTime } from "../api";
 import type { AllocationMode, NumberRecord } from "../types";
@@ -50,9 +51,11 @@ export function NumbersTab({
 }: NumbersTabProps) {
   const [numbers, setNumbers] = useState<NumberRecord[]>([]);
   const [availableTags, setAvailableTags] = useState<string[]>([]);
+  const [availableRanges, setAvailableRanges] = useState<Array<{ rangeName: string; count: number }>>([]);
   const [flaggedCount, setFlaggedCount] = useState(0);
   const [search, setSearch] = useState("");
   const [tagFilter, setTagFilter] = useState("");
+  const [rangeFilter, setRangeFilter] = useState("");
   const [flaggedOnly, setFlaggedOnly] = useState(false);
   const [page, setPage] = useState(1);
   const [lastPage, setLastPage] = useState(1);
@@ -60,6 +63,14 @@ export function NumbersTab({
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState<"txt" | "csv" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [selectedNumbers, setSelectedNumbers] = useState<string[]>([]);
+  const [returning, setReturning] = useState(false);
+  const [returnModal, setReturnModal] = useState<
+    | null
+    | { mode: "numbers"; numbers: string[] }
+    | { mode: "range"; rangeName: string }
+  >(null);
   const [copiedNum, setCopiedNum] = useState<string | null>(null);
   const [copiedApiNum, setCopiedApiNum] = useState<string | null>(null);
   const [allocation, setAllocation] = useState<{
@@ -89,10 +100,12 @@ export function NumbersTab({
       });
       if (search.trim()) params.set("search", search.trim());
       if (tagFilter.trim()) params.set("tag", tagFilter.trim());
+      if (rangeFilter.trim()) params.set("range", rangeFilter.trim());
       if (flaggedOnly) params.set("flagged", "1");
       const res = await apiRequest<{
         data: NumberRecord[];
         availableTags?: string[];
+        availableRanges?: Array<{ rangeName: string; count: number }>;
         flaggedCount?: number;
         autoReclaimEnabled?: boolean;
         autoReclaimHours?: number;
@@ -101,6 +114,7 @@ export function NumbersTab({
       }>(`/api/dashboard/numbers?${params.toString()}`);
       setNumbers(res.data);
       setAvailableTags(res.availableTags || []);
+      setAvailableRanges(res.availableRanges || []);
       setFlaggedCount(res.flaggedCount || 0);
       if (typeof res.autoReclaimEnabled === "boolean") {
         setAutoReclaimEnabled(res.autoReclaimEnabled);
@@ -116,7 +130,7 @@ export function NumbersTab({
     } finally {
       setLoading(false);
     }
-  }, [page, search, tagFilter, flaggedOnly]);
+  }, [page, search, tagFilter, rangeFilter, flaggedOnly]);
 
   useEffect(() => {
     fetchNumbers();
@@ -216,6 +230,66 @@ export function NumbersTab({
     }
   }
 
+  const canReturn =
+    allocation?.mode === "restricted" ||
+    (allocation?.allowedNumbers.length ?? 0) > 0 ||
+    (allocation?.allowedRanges.length ?? 0) > 0;
+
+  const pageNumbers = numbers.map((n) => n.number);
+  const allPageSelected =
+    pageNumbers.length > 0 && pageNumbers.every((num) => selectedNumbers.includes(num));
+
+  function toggleSelectNumber(num: string) {
+    setSelectedNumbers((prev) =>
+      prev.includes(num) ? prev.filter((x) => x !== num) : [...prev, num]
+    );
+  }
+
+  function toggleSelectAllPage() {
+    if (allPageSelected) {
+      setSelectedNumbers((prev) => prev.filter((x) => !pageNumbers.includes(x)));
+    } else {
+      setSelectedNumbers((prev) => Array.from(new Set([...prev, ...pageNumbers])));
+    }
+  }
+
+  async function handleConfirmReturn() {
+    if (!returnModal) return;
+    setReturning(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const payload =
+        returnModal.mode === "range"
+          ? { rangeName: returnModal.rangeName }
+          : { numbers: returnModal.numbers };
+      const res = await apiRequest<{
+        success: boolean;
+        returnedCount: number;
+        returnedRanges: string[];
+      }>("/api/dashboard/numbers/return", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      setReturnModal(null);
+      setSelectedNumbers([]);
+      if (returnModal.mode === "range" && rangeFilter === returnModal.rangeName) {
+        setRangeFilter("");
+        setPage(1);
+      }
+      setNotice(
+        returnModal.mode === "range"
+          ? `Returned range "${returnModal.rangeName}" (${res.returnedCount} number(s)) back to the free pool.`
+          : `Returned ${res.returnedCount} number(s) back to the free pool.`
+      );
+      await fetchNumbers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to return numbers.");
+    } finally {
+      setReturning(false);
+    }
+  }
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -233,6 +307,23 @@ export function NumbersTab({
               className="w-64 sm:w-72 rounded-lg bg-[#0F1629] border border-[#1E2A45] pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
             />
           </div>
+
+          <select
+            value={rangeFilter}
+            onChange={(e) => {
+              setPage(1);
+              setRangeFilter(e.target.value);
+              setSelectedNumbers([]);
+            }}
+            className="rounded-lg bg-[#0F1629] border border-[#1E2A45] px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+          >
+            <option value="">All Ranges</option>
+            {availableRanges.map((r) => (
+              <option key={r.rangeName} value={r.rangeName}>
+                {r.rangeName} ({r.count})
+              </option>
+            ))}
+          </select>
 
           <select
             value={tagFilter}
@@ -291,6 +382,22 @@ export function NumbersTab({
             <Download className="h-3.5 w-3.5 text-emerald-400" />
             <span>{exporting === "csv" ? "Saving..." : ".csv"}</span>
           </button>
+          {canReturn && availableRanges.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                setReturnModal({
+                  mode: "range",
+                  rangeName: rangeFilter || availableRanges[0].rangeName,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-950/45 border border-amber-700/60 hover:bg-amber-900/50 px-3 py-2 text-xs text-amber-200 transition-colors cursor-pointer"
+              title="Return all numbers from a selected range back to the free pool"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+              <span>Return Range</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={fetchNumbers}
@@ -335,9 +442,40 @@ export function NumbersTab({
         </div>
       )}
 
+      {notice && (
+        <div className="rounded-lg bg-emerald-950/40 border border-emerald-700/60 px-4 py-3 text-xs text-emerald-200">
+          {notice}
+        </div>
+      )}
+
       {error && (
         <div className="rounded-lg bg-red-950/40 border border-red-800/60 px-4 py-3 text-xs text-red-200">
           {error}
+        </div>
+      )}
+
+      {canReturn && selectedNumbers.length > 0 && (
+        <div className="rounded-lg bg-amber-950/35 border border-amber-700/60 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-amber-100 font-medium">
+            {selectedNumbers.length} number(s) selected
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedNumbers([])}
+              className="px-2.5 py-1.5 rounded-md border border-[#1E2A45] bg-[#090D16] text-slate-300 hover:text-white cursor-pointer"
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              onClick={() => setReturnModal({ mode: "numbers", numbers: selectedNumbers })}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-600 hover:bg-amber-500 text-white font-medium cursor-pointer"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+              <span>Return Selected ({selectedNumbers.length})</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -346,6 +484,17 @@ export function NumbersTab({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-[#1E2A45] text-xs font-medium text-slate-400">
+                {canReturn && (
+                  <th className="py-3 pl-4 pr-1 w-8">
+                    <input
+                      type="checkbox"
+                      checked={allPageSelected}
+                      onChange={toggleSelectAllPage}
+                      aria-label="Select all numbers on page"
+                      className="h-3.5 w-3.5 rounded border-[#1E2A45] bg-[#090D16] accent-amber-500 cursor-pointer"
+                    />
+                  </th>
+                )}
                 <th className="py-3 px-4">Number</th>
                 <th className="py-3 px-4">Range</th>
                 <th className="py-3 px-4 whitespace-nowrap">Tag &amp; Note</th>
@@ -358,15 +507,15 @@ export function NumbersTab({
               {loading ? (
                 Array.from({ length: 6 }).map((_, i) => (
                   <tr key={i}>
-                    <td colSpan={6} className="py-3.5 px-4">
+                    <td colSpan={canReturn ? 7 : 6} className="py-3.5 px-4">
                       <div className="h-4 rounded bg-[#18233D] animate-pulse" />
                     </td>
                   </tr>
                 ))
               ) : numbers.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-14 px-4 text-center text-slate-500">
-                    {flaggedOnly || tagFilter || search
+                  <td colSpan={canReturn ? 7 : 6} className="py-14 px-4 text-center text-slate-500">
+                    {flaggedOnly || tagFilter || rangeFilter || search
                       ? "No numbers match your current filter."
                       : "No numbers assigned to your account yet. Request a range from the Request Numbers tab to get started."}
                   </td>
@@ -379,6 +528,17 @@ export function NumbersTab({
                       n.flagged ? "bg-red-950/15 hover:bg-red-950/25" : "hover:bg-[#141E36]/70"
                     }`}
                   >
+                    {canReturn && (
+                      <td className="py-3 pl-4 pr-1 w-8">
+                        <input
+                          type="checkbox"
+                          checked={selectedNumbers.includes(n.number)}
+                          onChange={() => toggleSelectNumber(n.number)}
+                          aria-label={`Select ${n.number}`}
+                          className="h-3.5 w-3.5 rounded border-[#1E2A45] bg-[#090D16] accent-amber-500 cursor-pointer"
+                        />
+                      </td>
+                    )}
                     <td className="py-3 px-4 font-mono text-blue-300 tabular-nums whitespace-nowrap">
                       <button
                         type="button"
@@ -483,6 +643,16 @@ export function NumbersTab({
                         >
                           <Flag className="h-3.5 w-3.5" />
                         </button>
+                        {canReturn && (
+                          <button
+                            type="button"
+                            onClick={() => setReturnModal({ mode: "numbers", numbers: [n.number] })}
+                            className="p-1 text-slate-500 hover:text-amber-300 cursor-pointer"
+                            title="Return this number to the free pool"
+                          >
+                            <Undo2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => copyApiEndpoint(n.number)}
@@ -671,6 +841,80 @@ export function NumbersTab({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Return Numbers / Range Confirmation Modal */}
+      {returnModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded-xl bg-[#0F1629] border border-[#253456] p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <Undo2 className="h-4 w-4 text-amber-400" />
+                <span>
+                  {returnModal.mode === "range" ? "Return Entire Range" : "Return Numbers to Pool"}
+                </span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setReturnModal(null)}
+                className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {returnModal.mode === "range" ? (
+              <div className="space-y-3">
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Choose a range to return all of its numbers assigned to your account back to the free pool.
+                </p>
+                <select
+                  value={returnModal.rangeName}
+                  onChange={(e) =>
+                    setReturnModal({ mode: "range", rangeName: e.target.value })
+                  }
+                  className="w-full rounded-lg bg-[#090D16] border border-[#1E2A45] px-3 py-2 text-xs text-white focus:outline-none focus:ring-2 focus:ring-amber-500/40"
+                >
+                  {availableRanges.map((r) => (
+                    <option key={r.rangeName} value={r.rangeName}>
+                      {r.rangeName} ({r.count} assigned)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Return <span className="font-semibold text-white">{returnModal.numbers.length}</span> selected number(s) back to the free pool? You will stop receiving OTPs for them once returned.
+                </p>
+                <div className="max-h-28 overflow-y-auto rounded-lg bg-[#090D16] border border-[#1E2A45] p-2.5 text-[11px] font-mono text-amber-200 break-all">
+                  {returnModal.numbers.slice(0, 20).join(", ")}
+                  {returnModal.numbers.length > 20 && ` … and ${returnModal.numbers.length - 20} more`}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setReturnModal(null)}
+                className="px-3.5 py-2 rounded-lg border border-[#1E2A45] text-xs text-slate-300 hover:text-white cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={returning}
+                onClick={handleConfirmReturn}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-60 text-xs font-medium text-white cursor-pointer"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                <span>{returning ? "Returning..." : "Confirm Return"}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

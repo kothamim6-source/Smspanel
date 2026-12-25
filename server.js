@@ -2870,14 +2870,40 @@ function applyUserNumberMetaUpdate(user, input) {
     availableTags: getUserAvailableTags(user)
   };
 }
+function getUserRangeCounts(user) {
+  const counts = /* @__PURE__ */ new Map();
+  const nums = filterNumbersForUser(user, store.numbers);
+  for (const n of nums) {
+    const clean = String(n.range_name || "General").trim() || "General";
+    const key = clean.toLowerCase();
+    const prev = counts.get(key);
+    if (prev) prev.count += 1;
+    else counts.set(key, { name: clean, count: 1 });
+  }
+  return Array.from(counts.values()).map((v) => ({ rangeName: v.name, count: v.count })).sort((a, b) => b.count - a.count || a.rangeName.localeCompare(b.rangeName));
+}
+function getNumberRangeMap() {
+  const map = /* @__PURE__ */ new Map();
+  for (const n of store.numbers) {
+    const d = normalizeDigits(n.number) || n.number.trim();
+    if (d) map.set(d, String(n.range_name || "General").trim() || "General");
+  }
+  return map;
+}
 app.get("/api/dashboard/numbers", requireAuth, (req, res) => {
   const user = req.authUser;
   const search = String(req.query.search || "").trim();
   const tag = String(req.query.tag || "").trim();
+  const rangeFilter = String(req.query.range || "").trim().toLowerCase();
   const flaggedOnly = req.query.flagged === "1" || req.query.flagged === "true";
   const page = Math.max(1, Number(req.query.page) || 1);
   const perPage = Math.min(100, Math.max(1, Number(req.query.per_page) || 25));
-  const filtered = filterEnrichedNumbers(user, { search, tag, flaggedOnly });
+  let filtered = filterEnrichedNumbers(user, { search, tag, flaggedOnly });
+  if (rangeFilter) {
+    filtered = filtered.filter(
+      (n) => (String(n.range_name || "General").trim().toLowerCase() || "general") === rangeFilter
+    );
+  }
   const total = filtered.length;
   const lastPage = Math.max(1, Math.ceil(total / perPage));
   const safePage = Math.min(page, lastPage);
@@ -2886,6 +2912,7 @@ app.get("/api/dashboard/numbers", requireAuth, (req, res) => {
     success: true,
     data: slice,
     availableTags: getUserAvailableTags(user),
+    availableRanges: getUserRangeCounts(user),
     flaggedCount: enrichNumbersWithUserMeta(user, filterNumbersForUser(user, store.numbers)).filter((n) => n.flagged).length,
     autoReclaimEnabled: Boolean(store.retentionSettings.autoReclaimEnabled),
     autoReclaimHours: Number(store.retentionSettings.autoReclaimHours) || 24,
@@ -2895,6 +2922,313 @@ app.get("/api/dashboard/numbers", requireAuth, (req, res) => {
       allowedNumbers: user.allowedNumbers
     },
     pagination: { current_page: safePage, per_page: perPage, total, last_page: lastPage }
+  });
+});
+app.post("/api/dashboard/numbers/return", requireAuth, (req, res) => {
+  const user = req.authUser;
+  if (user.allocationMode !== "restricted" && user.allowedNumbers.length === 0 && user.allowedRanges.length === 0) {
+    res.status(400).json({
+      success: false,
+      error: {
+        code: "NOT_ASSIGNED_INDIVIDUALLY",
+        message: "Accounts with unrestricted pool access do not have individually assigned numbers to return."
+      }
+    });
+    return;
+  }
+  const rawNumbers = Array.isArray(req.body?.numbers) ? req.body.numbers : [];
+  const rawRanges = [];
+  if (typeof req.body?.rangeName === "string" && req.body.rangeName.trim()) {
+    rawRanges.push(req.body.rangeName.trim());
+  }
+  if (Array.isArray(req.body?.ranges)) {
+    for (const r of req.body.ranges) {
+      const clean = String(r || "").trim();
+      if (clean) rawRanges.push(clean);
+    }
+  }
+  const targetDigits = new Set(
+    rawNumbers.slice(0, 500).map((n) => normalizeDigits(String(n || ""))).filter(Boolean)
+  );
+  const targetRanges = new Set(
+    rawRanges.slice(0, 50).map((r) => r.trim().toLowerCase()).filter(Boolean)
+  );
+  if (targetDigits.size === 0 && targetRanges.size === 0) {
+    res.status(400).json({
+      success: false,
+      error: { code: "EMPTY_SELECTION", message: "Select at least one number or range to return." }
+    });
+    return;
+  }
+  const rangeMap = getNumberRangeMap();
+  const returnedNumbers = [];
+  const returnedRanges = [];
+  if (targetRanges.size > 0 && user.allowedRanges.length > 0) {
+    const nextRanges = [];
+    for (const r of user.allowedRanges) {
+      if (targetRanges.has(r.trim().toLowerCase())) {
+        returnedRanges.push(r);
+      } else {
+        nextRanges.push(r);
+      }
+    }
+    user.allowedRanges = nextRanges;
+  }
+  const nextAllowedNumbers = [];
+  const removedDigitsSet = /* @__PURE__ */ new Set();
+  for (const num of user.allowedNumbers) {
+    const d = normalizeDigits(num) || num.trim();
+    const numRangeLower = (rangeMap.get(d) || "General").toLowerCase();
+    const matchesNumber = targetDigits.has(d);
+    const matchesRange = targetRanges.size > 0 && targetRanges.has(numRangeLower);
+    if (matchesNumber || matchesRange) {
+      returnedNumbers.push(num);
+      removedDigitsSet.add(d);
+      if (user.assignedNumberAt && d) delete user.assignedNumberAt[d];
+      if (user.numberMeta && d) delete user.numberMeta[d];
+    } else {
+      nextAllowedNumbers.push(num);
+    }
+  }
+  user.allowedNumbers = nextAllowedNumbers;
+  if (removedDigitsSet.size === 0 && returnedRanges.length === 0) {
+    res.status(404).json({
+      success: false,
+      error: {
+        code: "NOTHING_RETURNED",
+        message: "None of the selected numbers or ranges are assigned to your account."
+      }
+    });
+    return;
+  }
+  if (removedDigitsSet.size > 0) {
+    store.numberReports = store.numberReports.filter(
+      (r) => !(r.userId === user.id && r.status === "pending" && removedDigitsSet.has(normalizeDigits(r.number) || r.number.trim()))
+    );
+  }
+  persistStoreImmediate();
+  broadcastOverviewToClients();
+  pushActivity({
+    type: "system",
+    title: "Numbers returned to pool",
+    detail: `${user.username} returned ${returnedNumbers.length} number(s)${returnedRanges.length ? ` and ${returnedRanges.length} range(s)` : ""} to the free pool`
+  });
+  res.json({
+    success: true,
+    returnedCount: returnedNumbers.length,
+    returnedNumbers,
+    returnedRanges
+  });
+});
+app.get("/api/admin/numbers/assigned", requireAdmin, (req, res) => {
+  const search = String(req.query.search || "").trim().toLowerCase();
+  const rangeFilter = String(req.query.range || "").trim().toLowerCase();
+  const userIdFilter = String(req.query.userId || "").trim();
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const perPage = Math.min(100, Math.max(1, Number(req.query.per_page) || 50));
+  const holdersByDigits = /* @__PURE__ */ new Map();
+  const rangeHoldersCount = /* @__PURE__ */ new Map();
+  for (const u of store.users) {
+    if (u.role === "admin") continue;
+    for (const num of u.allowedNumbers) {
+      const d = normalizeDigits(num) || num.trim();
+      if (!d) continue;
+      const list = holdersByDigits.get(d) || [];
+      list.push({
+        userId: u.id,
+        username: u.username,
+        displayName: u.displayName,
+        assignedAt: u.assignedNumberAt?.[d] || null
+      });
+      holdersByDigits.set(d, list);
+    }
+    for (const r of u.allowedRanges) {
+      const key = r.trim().toLowerCase();
+      if (key) rangeHoldersCount.set(key, (rangeHoldersCount.get(key) || 0) + 1);
+    }
+  }
+  const otpCountByDigits = /* @__PURE__ */ new Map();
+  for (const m of store.messages) {
+    if (!m.otpCode) continue;
+    const d = normalizeDigits(m.number) || m.number.trim();
+    if (d) otpCountByDigits.set(d, (otpCountByDigits.get(d) || 0) + 1);
+  }
+  const rangeMap = getNumberRangeMap();
+  const rangeStatsMap = /* @__PURE__ */ new Map();
+  const ensureRangeStat = (name) => {
+    const clean = String(name || "General").trim() || "General";
+    const key = clean.toLowerCase();
+    let entry = rangeStatsMap.get(key);
+    if (!entry) {
+      entry = { rangeName: clean, totalCount: 0, assignedCount: 0, freeCount: 0, rangeHolders: rangeHoldersCount.get(key) || 0 };
+      rangeStatsMap.set(key, entry);
+    }
+    return entry;
+  };
+  const rowsMap = /* @__PURE__ */ new Map();
+  for (const n of store.numbers) {
+    const d = normalizeDigits(n.number) || n.number.trim();
+    const rName = String(n.range_name || "General").trim() || "General";
+    const stat = ensureRangeStat(rName);
+    stat.totalCount += 1;
+    const holders = holdersByDigits.get(d) || [];
+    if (holders.length > 0) {
+      stat.assignedCount += 1;
+      rowsMap.set(d, {
+        number: n.number,
+        digits: d,
+        rangeName: rName,
+        otpCount: otpCountByDigits.get(d) || 0,
+        holders
+      });
+    } else {
+      stat.freeCount += 1;
+    }
+  }
+  for (const [d, holders] of holdersByDigits.entries()) {
+    if (!rowsMap.has(d)) {
+      const rName = rangeMap.get(d) || "General";
+      const stat = ensureRangeStat(rName);
+      stat.assignedCount += 1;
+      rowsMap.set(d, {
+        number: d,
+        digits: d,
+        rangeName: rName,
+        otpCount: otpCountByDigits.get(d) || 0,
+        holders
+      });
+    }
+  }
+  const allAssigned = Array.from(rowsMap.values());
+  const totalAssignments = allAssigned.reduce((sum, item) => sum + item.holders.length, 0);
+  let filtered = allAssigned;
+  if (rangeFilter) {
+    filtered = filtered.filter((item) => item.rangeName.toLowerCase() === rangeFilter);
+  }
+  if (userIdFilter) {
+    filtered = filtered.filter((item) => item.holders.some((h) => h.userId === userIdFilter));
+  }
+  if (search) {
+    filtered = filtered.filter(
+      (item) => item.number.toLowerCase().includes(search) || item.rangeName.toLowerCase().includes(search) || item.holders.some(
+        (h) => h.username.toLowerCase().includes(search) || h.displayName.toLowerCase().includes(search)
+      )
+    );
+  }
+  filtered.sort((a, b) => a.rangeName.localeCompare(b.rangeName) || a.number.localeCompare(b.number));
+  const total = filtered.length;
+  const lastPage = Math.max(1, Math.ceil(total / perPage));
+  const safePage = Math.min(page, lastPage);
+  const slice = filtered.slice((safePage - 1) * perPage, safePage * perPage);
+  const ranges = Array.from(rangeStatsMap.values()).sort(
+    (a, b) => b.assignedCount - a.assignedCount || a.rangeName.localeCompare(b.rangeName)
+  );
+  const usersList = store.users.filter((u) => u.role !== "admin").map((u) => ({ id: u.id, username: u.username, displayName: u.displayName, assignedCount: u.allowedNumbers.length }));
+  res.json({
+    success: true,
+    data: slice,
+    ranges,
+    users: usersList,
+    summary: {
+      totalPool: store.numbers.length,
+      assignedUnique: allAssigned.length,
+      totalAssignments,
+      freePool: Math.max(0, store.numbers.length - allAssigned.length)
+    },
+    pagination: { current_page: safePage, per_page: perPage, total, last_page: lastPage }
+  });
+});
+app.post("/api/admin/numbers/return", requireAdmin, (req, res) => {
+  const allAssigned = Boolean(req.body?.allAssigned);
+  const rawNumbers = Array.isArray(req.body?.numbers) ? req.body.numbers : [];
+  const rawRanges = [];
+  if (typeof req.body?.rangeName === "string" && req.body.rangeName.trim()) {
+    rawRanges.push(req.body.rangeName.trim());
+  }
+  if (Array.isArray(req.body?.ranges)) {
+    for (const r of req.body.ranges) {
+      const clean = String(r || "").trim();
+      if (clean) rawRanges.push(clean);
+    }
+  }
+  const targetDigits = new Set(
+    rawNumbers.slice(0, 2e3).map((n) => normalizeDigits(String(n || ""))).filter(Boolean)
+  );
+  const targetRanges = new Set(
+    rawRanges.slice(0, 100).map((r) => r.trim().toLowerCase()).filter(Boolean)
+  );
+  if (!allAssigned && targetDigits.size === 0 && targetRanges.size === 0) {
+    res.status(400).json({
+      success: false,
+      error: { code: "EMPTY_SELECTION", message: "Select numbers, a range, or choose Return All Assigned." }
+    });
+    return;
+  }
+  const rangeMap = getNumberRangeMap();
+  const returnedDigitsUnique = /* @__PURE__ */ new Set();
+  const returnedRangesSet = /* @__PURE__ */ new Set();
+  let returnedAssignments = 0;
+  let affectedUsers = 0;
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  for (const u of store.users) {
+    if (u.role === "admin") continue;
+    let userChanged = false;
+    if (u.allowedRanges.length > 0 && (allAssigned || targetRanges.size > 0)) {
+      const nextRanges = [];
+      for (const r of u.allowedRanges) {
+        if (allAssigned || targetRanges.has(r.trim().toLowerCase())) {
+          returnedRangesSet.add(r);
+          userChanged = true;
+        } else {
+          nextRanges.push(r);
+        }
+      }
+      u.allowedRanges = nextRanges;
+    }
+    if (u.allowedNumbers.length > 0) {
+      const nextNums = [];
+      for (const num of u.allowedNumbers) {
+        const d = normalizeDigits(num) || num.trim();
+        const numRangeLower = (rangeMap.get(d) || "General").toLowerCase();
+        const matches = allAssigned || targetDigits.has(d) || targetRanges.size > 0 && targetRanges.has(numRangeLower);
+        if (matches) {
+          returnedAssignments += 1;
+          returnedDigitsUnique.add(d);
+          if (u.assignedNumberAt && d) delete u.assignedNumberAt[d];
+          if (u.numberMeta && d) delete u.numberMeta[d];
+          userChanged = true;
+        } else {
+          nextNums.push(num);
+        }
+      }
+      u.allowedNumbers = nextNums;
+    }
+    if (userChanged) affectedUsers += 1;
+  }
+  if (returnedDigitsUnique.size > 0) {
+    for (const r of store.numberReports) {
+      const rd = normalizeDigits(r.number) || r.number.trim();
+      if (r.status === "pending" && returnedDigitsUnique.has(rd)) {
+        r.status = "removed";
+        r.adminNote = r.adminNote || "Returned to pool by admin";
+        r.reviewedBy = req.authUser.username;
+        r.reviewedAt = nowIso;
+      }
+    }
+  }
+  persistStoreImmediate();
+  broadcastOverviewToClients();
+  pushActivity({
+    type: "system",
+    title: allAssigned ? "All numbers returned to pool" : "Admin returned numbers from all users",
+    detail: `Returned ${returnedAssignments} assignment(s) (${returnedDigitsUnique.size} unique number(s)) across ${affectedUsers} user(s) back to the free pool`
+  });
+  res.json({
+    success: true,
+    returnedAssignments,
+    returnedNumbersCount: returnedDigitsUnique.size,
+    affectedUsers,
+    returnedRanges: Array.from(returnedRangesSet)
   });
 });
 app.put("/api/dashboard/numbers/meta", requireAuth, (req, res) => {
