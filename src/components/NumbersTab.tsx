@@ -12,6 +12,8 @@ import {
   Flag,
   StickyNote,
   X,
+  Clock,
+  ShieldCheck,
 } from "lucide-react";
 import { apiRequest, downloadNumbersExport, formatDateTime } from "../api";
 import type { AllocationMode, NumberRecord } from "../types";
@@ -29,6 +31,17 @@ const FLAG_REASONS = [
   "Banned / Blocked",
   "Invalid format",
 ];
+
+function formatCountdown(ms: number): string {
+  if (ms <= 0) return "Due now";
+  const totalMinutes = Math.ceil(ms / 60_000);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const mins = totalMinutes % 60;
+  if (days >= 1) return `${days}d ${hours}h left`;
+  if (hours >= 1) return `${hours}h ${mins}m left`;
+  return `${mins}m left`;
+}
 
 export function NumbersTab({
   onViewMessages,
@@ -54,6 +67,9 @@ export function NumbersTab({
     allowedRanges: string[];
     allowedNumbers: string[];
   } | null>(null);
+  const [autoReclaimEnabled, setAutoReclaimEnabled] = useState(false);
+  const [autoReclaimHours, setAutoReclaimHours] = useState(24);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Edit tag/note/flag modal state
   const [editing, setEditing] = useState<NumberRecord | null>(null);
@@ -78,12 +94,20 @@ export function NumbersTab({
         data: NumberRecord[];
         availableTags?: string[];
         flaggedCount?: number;
+        autoReclaimEnabled?: boolean;
+        autoReclaimHours?: number;
         allocation?: { mode: AllocationMode; allowedRanges: string[]; allowedNumbers: string[] };
         pagination: { current_page: number; last_page: number; total: number };
       }>(`/api/dashboard/numbers?${params.toString()}`);
       setNumbers(res.data);
       setAvailableTags(res.availableTags || []);
       setFlaggedCount(res.flaggedCount || 0);
+      if (typeof res.autoReclaimEnabled === "boolean") {
+        setAutoReclaimEnabled(res.autoReclaimEnabled);
+      }
+      if (typeof res.autoReclaimHours === "number") {
+        setAutoReclaimHours(res.autoReclaimHours);
+      }
       if (res.allocation) setAllocation(res.allocation);
       setLastPage(res.pagination.last_page);
       setTotal(res.pagination.total);
@@ -97,6 +121,11 @@ export function NumbersTab({
   useEffect(() => {
     fetchNumbers();
   }, [fetchNumbers]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   function openMetaModal(n: NumberRecord) {
     setEditing(n);
@@ -404,7 +433,35 @@ export function NumbersTab({
                       {n.otp_count ?? 0}
                     </td>
                     <td className="py-3 px-4 font-mono text-slate-400 tabular-nums whitespace-nowrap">
-                      {formatDateTime(n.assigned_at)}
+                      <div>{formatDateTime(n.assigned_at)}</div>
+                      {autoReclaimEnabled && n.reclaimProtected && (
+                        <span
+                          className="mt-1 inline-flex items-center gap-1 rounded border border-emerald-700/60 bg-emerald-950/50 px-1.5 py-0.5 text-[10px] font-sans font-medium text-emerald-300"
+                          title="An OTP arrived after assignment, so this number is protected from auto-reclaim"
+                        >
+                          <ShieldCheck className="h-3 w-3" />
+                          OTP active · kept
+                        </span>
+                      )}
+                      {autoReclaimEnabled && !n.reclaimProtected && n.reclaimAt && (() => {
+                        const target = Date.parse(n.reclaimAt);
+                        if (!Number.isFinite(target)) return null;
+                        const remaining = target - nowMs;
+                        const urgent = remaining < 2 * 3600_000;
+                        return (
+                          <span
+                            className={`mt-1 inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-mono font-medium tabular-nums ${
+                              urgent
+                                ? "border-red-700/70 bg-red-950/60 text-red-200"
+                                : "border-amber-700/60 bg-amber-950/45 text-amber-200"
+                            }`}
+                            title={`Auto-reclaimed after ${autoReclaimHours}h if no OTP arrives`}
+                          >
+                            <Clock className="h-3 w-3" />
+                            {formatCountdown(remaining)}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-2.5">

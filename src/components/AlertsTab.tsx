@@ -9,6 +9,9 @@ import {
   AlertCircle,
   CheckCircle2,
   KeyRound,
+  RefreshCw,
+  Pencil,
+  Activity,
 } from "lucide-react";
 import { apiRequest, formatDateTime } from "../api";
 import type { PublicUser, UserAlertSettings } from "../types";
@@ -31,6 +34,10 @@ export default function AlertsTab({ user, onUserUpdated }: AlertsTabProps) {
   });
   const [telegramBotConfigured, setTelegramBotConfigured] = useState(false);
   const [webhookSecretInput, setWebhookSecretInput] = useState("");
+  const [editingSecret, setEditingSecret] = useState(false);
+  const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
+  const [copiedWhSecret, setCopiedWhSecret] = useState(false);
+  const [rotatingSecret, setRotatingSecret] = useState(false);
   const [sourcesText, setSourcesText] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -97,11 +104,45 @@ export default function AlertsTab({ user, onUserUpdated }: AlertsTabProps) {
       setSettings(res.settings);
       setTelegramBotConfigured(res.telegramBotConfigured);
       setWebhookSecretInput("");
+      setEditingSecret(false);
       setNotice("Alert settings saved.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save alert settings.");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRotateWebhookSecret = async () => {
+    setRotatingSecret(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        success: boolean;
+        secret: string;
+        settings: UserAlertSettings;
+      }>("/api/alerts/webhook/rotate-secret", { method: "POST" });
+      setSettings(res.settings);
+      setRevealedSecret(res.secret);
+      setEditingSecret(false);
+      setWebhookSecretInput("");
+      setNotice("New webhook signing secret generated. Copy it now—it will stay masked after you leave.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to rotate webhook secret.");
+    } finally {
+      setRotatingSecret(false);
+    }
+  };
+
+  const handleCopyRevealedSecret = async () => {
+    if (!revealedSecret) return;
+    try {
+      await navigator.clipboard.writeText(revealedSecret);
+      setCopiedWhSecret(true);
+      setTimeout(() => setCopiedWhSecret(false), 1800);
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -318,29 +359,143 @@ export default function AlertsTab({ user, onUserUpdated }: AlertsTabProps) {
           </div>
 
           <div>
-            <label className="block text-xs text-slate-400 mb-1.5">
-              HMAC Signing Secret {settings.webhookSecretConfigured ? "(configured — leave blank to keep)" : "(optional)"}
-            </label>
-            <input
-              type="password"
-              value={webhookSecretInput}
-              onChange={(e) => setWebhookSecretInput(e.target.value)}
-              placeholder="Signed as X-Panel-Signature: sha256=..."
-              className="w-full px-3 py-2 rounded-lg bg-[#0B1120] border border-[#1E2A45] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 font-mono"
-            />
+            <div className="flex items-center justify-between mb-1.5 gap-2">
+              <label className="text-xs text-slate-400">HMAC Signing Secret</label>
+              <button
+                type="button"
+                onClick={handleRotateWebhookSecret}
+                disabled={rotatingSecret}
+                className="inline-flex items-center gap-1 text-[11px] text-violet-300 hover:text-white disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${rotatingSecret ? "animate-spin" : ""}`} />
+                {settings.webhookSecretConfigured ? "Rotate Secret" : "Generate Secret"}
+              </button>
+            </div>
+            {revealedSecret && (
+              <div className="mb-2 flex items-center gap-2 rounded-lg bg-emerald-950/35 border border-emerald-700/60 px-3 py-2">
+                <code className="flex-1 text-xs font-mono text-emerald-200 break-all">{revealedSecret}</code>
+                <button
+                  type="button"
+                  onClick={handleCopyRevealedSecret}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-900/60 text-[11px] text-emerald-100 cursor-pointer shrink-0"
+                >
+                  {copiedWhSecret ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  {copiedWhSecret ? "Copied" : "Copy"}
+                </button>
+              </div>
+            )}
+            {settings.webhookSecretConfigured && !editingSecret ? (
+              <div className="flex items-center gap-2">
+                <div className="flex-1 px-3 py-2 rounded-lg bg-[#0B1120] border border-emerald-700/40 text-sm text-emerald-200 font-mono flex items-center justify-between gap-2">
+                  <span>{settings.webhookSecretMasked || "••••••••••••"}</span>
+                  <span className="text-[10px] font-sans font-medium text-emerald-300">Saved</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingSecret(true)}
+                  className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-[#1E2A45] hover:border-violet-500/50 text-xs text-slate-200 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  Edit
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  value={webhookSecretInput}
+                  onChange={(e) => setWebhookSecretInput(e.target.value)}
+                  placeholder="Signed as X-Panel-Signature: sha256=..."
+                  className="flex-1 px-3 py-2 rounded-lg bg-[#0B1120] border border-[#1E2A45] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 font-mono"
+                />
+                {settings.webhookSecretConfigured && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingSecret(false);
+                      setWebhookSecretInput("");
+                    }}
+                    className="px-3 py-2 rounded-lg border border-[#1E2A45] text-xs text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="flex items-center justify-end pt-1">
+          <div className="flex items-center justify-between pt-1 text-[11px] text-slate-500">
+            <span>Headers: <code className="font-mono text-slate-400">X-Panel-Event</code>, <code className="font-mono text-slate-400">X-Panel-Signature</code></span>
             <button
+              type="button"
               onClick={handleTestWebhook}
               disabled={testingWh || !settings.webhookUrl}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#1E2A45] hover:border-violet-500/50 text-xs text-slate-200 disabled:opacity-50 transition"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#1E2A45] hover:border-violet-500/50 text-xs text-slate-200 disabled:opacity-50 transition cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" />
               {testingWh ? "Sending..." : "Test Webhook"}
             </button>
           </div>
         </div>
+      </div>
+
+      {/* Recent Webhook Delivery Logs */}
+      <div className="rounded-xl bg-[#0F1629] border border-[#1E2A45] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-[#1E2A45] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4 text-violet-400" />
+            <h3 className="text-sm font-medium text-white">Recent Webhook Deliveries</h3>
+          </div>
+          <span className="text-xs text-slate-500 font-mono tabular-nums">
+            {settings.webhookLogs?.length ?? 0} logged
+          </span>
+        </div>
+        {settings.webhookLogs && settings.webhookLogs.length > 0 ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-[#1E2A45] text-slate-400 font-medium">
+                  <th className="py-2.5 px-5">Event</th>
+                  <th className="py-2.5 px-4">Result</th>
+                  <th className="py-2.5 px-4 text-right">Latency</th>
+                  <th className="py-2.5 px-4">Details</th>
+                  <th className="py-2.5 px-5 text-right">Time</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#18233D]">
+                {settings.webhookLogs.map((log) => (
+                  <tr key={log.id} className="hover:bg-[#141E36]/50">
+                    <td className="py-2.5 px-5 font-mono text-slate-200 whitespace-nowrap">{log.event}</td>
+                    <td className="py-2.5 px-4 whitespace-nowrap">
+                      <span
+                        className={`px-2 py-0.5 rounded border text-[11px] font-mono ${
+                          log.ok
+                            ? "bg-emerald-950/50 border-emerald-700/60 text-emerald-300"
+                            : "bg-red-950/50 border-red-700/60 text-red-300"
+                        }`}
+                      >
+                        {log.statusCode ? `HTTP ${log.statusCode}` : log.ok ? "OK" : "ERR"}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 text-right font-mono text-slate-400 tabular-nums whitespace-nowrap">
+                      {log.latencyMs}ms
+                    </td>
+                    <td className="py-2.5 px-4 text-slate-400 truncate max-w-[260px]" title={log.error || "Delivered"}>
+                      {log.error || "Delivered"}
+                    </td>
+                    <td className="py-2.5 px-5 text-right font-mono text-slate-500 whitespace-nowrap">
+                      {formatDateTime(log.timestamp)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="px-5 py-6 text-xs text-slate-500 text-center">
+            No webhook deliveries yet. Enable your HTTPS webhook above and click Test Webhook to verify.
+          </p>
+        )}
       </div>
 
       {/* Source Filter & Save Bar */}

@@ -68,6 +68,9 @@ export interface NumberRecord {
   flagged?: boolean;
   flagReason?: string;
   flaggedAt?: string | null;
+  reclaimAt?: string | null;
+  reclaimRemainingMs?: number | null;
+  reclaimProtected?: boolean;
 }
 
 export interface NumberFlagReport {
@@ -84,6 +87,7 @@ export interface NumberFlagReport {
   reviewedBy: string | null;
   reviewedAt: string | null;
   createdAt: string;
+  replacedWith?: string | null;
 }
 
 export interface HotRangeItem {
@@ -97,6 +101,9 @@ export interface HotRangeItem {
   successRatePct: number;
   successTier: "none" | "very_low" | "low" | "medium" | "good" | "high";
   successLabel: string;
+  serviceFiltered?: string | null;
+  serviceOtps24h?: number;
+  serviceMessages24h?: number;
   topSources: string[];
   lastMessageAt: string | null;
 }
@@ -375,15 +382,50 @@ export interface RangeProfitRow {
   projectedProfitUsd: number;
 }
 
+export interface UserWebhookLogEntry {
+  id: string;
+  event: string;
+  ok: boolean;
+  statusCode: number | null;
+  latencyMs: number;
+  error: string | null;
+  timestamp: string;
+}
+
 export interface UserAlertSettings {
   telegramEnabled: boolean;
   telegramChatId: string;
   webhookEnabled: boolean;
   webhookUrl: string;
   webhookSecretConfigured: boolean;
+  webhookSecretMasked?: string;
+  webhookLogs?: UserWebhookLogEntry[];
   sourcesFilter: string[];
   lastTriggeredAt: string | null;
   lastStatus: string;
+}
+
+export interface RangeAlertSettings {
+  enabled: boolean;
+  downtimeMinutes: number;
+  badReportThreshold: number;
+  telegramAlertEnabled: boolean;
+  telegramChatId: string;
+  lastCheckedAt: string | null;
+}
+
+export interface RangeHealthAlert {
+  id: string;
+  key: string;
+  kind: "downtime" | "quality";
+  severity: "warning" | "critical";
+  rangeName: string;
+  title: string;
+  detail: string;
+  silentMinutes?: number;
+  pendingBadCount?: number;
+  lastMessageAt: string | null;
+  detectedAt: string;
 }
 
 export interface TicketReply {

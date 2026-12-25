@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AreaChart,
   Area,
@@ -22,8 +22,8 @@ import {
   AlertTriangle,
   TrendingUp,
 } from "lucide-react";
-import { formatRelativeTime } from "../api";
-import type { OverviewResponse, PerformanceTier } from "../types";
+import { apiRequest, formatRelativeTime } from "../api";
+import type { HotRangeItem, OverviewResponse, PerformanceTier } from "../types";
 
 const TIER_STEPS: Array<{
   tier: PerformanceTier;
@@ -112,6 +112,64 @@ export function OverviewTab({
   const [copiedRange, setCopiedRange] = useState<string | null>(null);
   const [panelView, setPanelView] = useState<"feed" | "system">("feed");
   const [rangeSort, setRangeSort] = useState<"active" | "rate">("rate");
+  const [rangeService, setRangeService] = useState("");
+  const [availableServices, setAvailableServices] = useState<string[]>([]);
+  const [filteredRanges, setFilteredRanges] = useState<HotRangeItem[] | null>(null);
+  const [rangesLoading, setRangesLoading] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiRequest<{ availableServices?: string[] }>("/api/dashboard/hot-ranges?sort=rate")
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.availableServices)) {
+          setAvailableServices(res.availableServices);
+        }
+      })
+      .catch(() => {
+        // ignore service list load failures
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!rangeService) {
+      setFilteredRanges(null);
+      setRangesLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setRangesLoading(true);
+    const params = new URLSearchParams({
+      sort: rangeSort,
+      service: rangeService,
+    });
+    apiRequest<{ ranges?: HotRangeItem[]; data?: HotRangeItem[]; availableServices?: string[] }>(
+      `/api/dashboard/hot-ranges?${params.toString()}`
+    )
+      .then((res) => {
+        if (cancelled) return;
+        const rows = Array.isArray(res.ranges)
+          ? res.ranges
+          : Array.isArray(res.data)
+          ? res.data
+          : [];
+        setFilteredRanges(rows);
+        if (Array.isArray(res.availableServices)) {
+          setAvailableServices(res.availableServices);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFilteredRanges([]);
+      })
+      .finally(() => {
+        if (!cancelled) setRangesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [rangeService, rangeSort]);
 
   const RANGE_RATE_BADGE: Record<string, string> = {
     none: "bg-slate-800/80 border-slate-700/70 text-slate-400",
@@ -700,6 +758,19 @@ export function OverviewTab({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <select
+              value={rangeService}
+              onChange={(e) => setRangeService(e.target.value)}
+              aria-label="Filter ranges by service"
+              className="rounded-lg bg-[#090D16] border border-[#1E2A45] px-2.5 py-1.5 text-[11px] text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/40 cursor-pointer"
+            >
+              <option value="">All Services</option>
+              {availableServices.map((svc) => (
+                <option key={svc} value={svc}>
+                  {svc}
+                </option>
+              ))}
+            </select>
             <div className="inline-flex items-center gap-1 p-0.5 bg-[#090D16] border border-[#1E2A45] rounded-lg text-[11px]">
               <button
                 type="button"
@@ -738,29 +809,55 @@ export function OverviewTab({
               <tr className="border-b border-[#1E2A45] text-xs font-medium text-slate-400">
                 <th className="py-3 px-6">Range</th>
                 <th className="py-3 px-4 whitespace-nowrap">Success Rate</th>
-                <th className="py-3 px-4 text-right whitespace-nowrap">1h / 24h Traffic</th>
+                <th className="py-3 px-4 text-right whitespace-nowrap">
+                  {rangeService ? `${rangeService} OTP / 24h` : "1h / 24h Traffic"}
+                </th>
                 <th className="py-3 px-4 text-right whitespace-nowrap">Free</th>
                 <th className="py-3 px-4">Top Services</th>
                 <th className="py-3 px-6 text-right whitespace-nowrap">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#18233D] text-xs">
-              {data?.hotRanges && data.hotRanges.length > 0 ? (
-                [...data.hotRanges]
-                  .sort((a, b) => {
-                    if (rangeSort === "rate") {
-                      if ((b.successRatePct ?? 0) !== (a.successRatePct ?? 0)) {
-                        return (b.successRatePct ?? 0) - (a.successRatePct ?? 0);
-                      }
-                      if ((b.numbersWithOtpCount ?? 0) !== (a.numbersWithOtpCount ?? 0)) {
-                        return (b.numbersWithOtpCount ?? 0) - (a.numbersWithOtpCount ?? 0);
-                      }
-                    }
-                    if (b.messages1h !== a.messages1h) return b.messages1h - a.messages1h;
-                    return b.messages24h - a.messages24h;
-                  })
-                  .slice(0, 8)
-                  .map((r, idx) => (
+              {rangesLoading ? (
+                Array.from({ length: 4 }).map((_, i) => (
+                  <tr key={i}>
+                    <td colSpan={6} className="py-3.5 px-6">
+                      <div className="h-4 rounded bg-[#18233D] animate-pulse" />
+                    </td>
+                  </tr>
+                ))
+              ) : (() => {
+                const sourceRows = rangeService
+                  ? filteredRanges ?? []
+                  : data?.hotRanges ?? [];
+                if (sourceRows.length === 0) {
+                  return (
+                    <tr>
+                      <td colSpan={6} className="py-8 px-6 text-center text-slate-500">
+                        {rangeService
+                          ? `No active working ranges received ${rangeService} OTPs in the last 24 hours.`
+                          : "No active working ranges detected yet. Ranges will appear here as live traffic flows in."}
+                      </td>
+                    </tr>
+                  );
+                }
+                const ranked = rangeService
+                  ? sourceRows.slice(0, 8)
+                  : [...sourceRows]
+                      .sort((a, b) => {
+                        if (rangeSort === "rate") {
+                          if ((b.successRatePct ?? 0) !== (a.successRatePct ?? 0)) {
+                            return (b.successRatePct ?? 0) - (a.successRatePct ?? 0);
+                          }
+                          if ((b.numbersWithOtpCount ?? 0) !== (a.numbersWithOtpCount ?? 0)) {
+                            return (b.numbersWithOtpCount ?? 0) - (a.numbersWithOtpCount ?? 0);
+                          }
+                        }
+                        if (b.messages1h !== a.messages1h) return b.messages1h - a.messages1h;
+                        return b.messages24h - a.messages24h;
+                      })
+                      .slice(0, 8);
+                return ranked.map((r, idx) => (
                   <tr key={r.rangeName} className="hover:bg-[#141E36]/60 transition-colors">
                     <td className="py-3 px-6 font-medium text-white whitespace-nowrap">
                       <span className="inline-flex items-center gap-2">
@@ -787,13 +884,25 @@ export function OverviewTab({
                         </span>
                       </div>
                       <p className="text-[10px] text-slate-500 font-mono tabular-nums mt-0.5">
-                        {r.numbersWithOtpCount ?? 0}/{r.numberCount || r.numbersWithOtpCount || 0} active
+                        {rangeService
+                          ? `${r.serviceOtps24h ?? 0} ${rangeService} OTP`
+                          : `${r.numbersWithOtpCount ?? 0}/${r.numberCount || r.numbersWithOtpCount || 0} active`}
                       </p>
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
-                      <span className="text-emerald-300">{r.messages1h}</span>
-                      <span className="text-slate-600 mx-1">/</span>
-                      <span className="text-slate-300">{r.messages24h}</span>
+                      {rangeService ? (
+                        <>
+                          <span className="text-emerald-300">{r.serviceOtps24h ?? 0}</span>
+                          <span className="text-slate-600 mx-1">/</span>
+                          <span className="text-slate-300">{r.serviceMessages24h ?? r.messages24h}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="text-emerald-300">{r.messages1h}</span>
+                          <span className="text-slate-600 mx-1">/</span>
+                          <span className="text-slate-300">{r.messages24h}</span>
+                        </>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-right font-mono text-blue-300 tabular-nums whitespace-nowrap">
                       {r.unassignedCount}
@@ -833,14 +942,8 @@ export function OverviewTab({
                       </div>
                     </td>
                   </tr>
-                ))
-              ) : (
-                <tr>
-                  <td colSpan={6} className="py-8 px-6 text-center text-slate-500">
-                    No active working ranges detected yet. Ranges will appear here as live traffic flows in.
-                  </td>
-                </tr>
-              )}
+                ));
+              })()}
             </tbody>
           </table>
         </div>

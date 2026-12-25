@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from "react";
-import { Flag, Trash2, UserMinus, XCircle, RefreshCw } from "lucide-react";
+import { Flag, Trash2, UserMinus, XCircle, RefreshCw, ArrowLeftRight } from "lucide-react";
 import { apiRequest, formatDateTime } from "../api";
 import type { NumberFlagReport } from "../types";
 
@@ -38,20 +38,25 @@ export function AdminNumberReportsPanel({ onUpdated }: AdminNumberReportsPanelPr
 
   async function handleReview(
     report: NumberFlagReport,
-    action: "dismiss" | "remove_user" | "remove_global"
+    action: "dismiss" | "remove_user" | "remove_global" | "replace_user"
   ) {
     setBusyId(report.id);
     setNotice(null);
     try {
-      await apiRequest(`/api/admin/number-reports/${report.id}/review`, {
-        method: "POST",
-        body: JSON.stringify({ action }),
-      });
+      const res = await apiRequest<{ success: boolean; replacedWith?: string | null }>(
+        `/api/admin/number-reports/${report.id}/review`,
+        {
+          method: "POST",
+          body: JSON.stringify({ action }),
+        }
+      );
       setNotice({
         tone: "success",
         text:
           action === "dismiss"
             ? `Dismissed report for ${report.number}.`
+            : action === "replace_user"
+            ? `Replaced ${report.number} with ${res.replacedWith} for @${report.username}.`
             : action === "remove_user"
             ? `Removed ${report.number} from @${report.username}.`
             : `Deleted ${report.number} globally from the pool and all users.`,
@@ -149,17 +154,34 @@ export function AdminNumberReportsPanel({ onUpdated }: AdminNumberReportsPanelPr
                         className={`px-2 py-0.5 rounded border text-[11px] font-medium ${
                           r.status === "pending"
                             ? "bg-amber-950/50 border-amber-700/60 text-amber-200"
+                            : r.replacedWith
+                            ? "bg-emerald-950/50 border-emerald-700/60 text-emerald-200"
                             : r.status === "removed"
                             ? "bg-red-950/50 border-red-700/60 text-red-200"
                             : "bg-slate-800/80 border-slate-700/70 text-slate-400"
                         }`}
                       >
-                        {r.status}
+                        {r.replacedWith ? "replaced" : r.status}
                       </span>
+                      {r.replacedWith && (
+                        <p className="mt-1 text-[10px] font-mono text-emerald-300">
+                          → {r.replacedWith}
+                        </p>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       {r.status === "pending" ? (
                         <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busyId === r.id}
+                            onClick={() => handleReview(r, "replace_user")}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-emerald-950/50 border border-emerald-700/60 text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-50 cursor-pointer"
+                            title="Swap with a free unassigned number from the same range"
+                          >
+                            <ArrowLeftRight className="h-3.5 w-3.5" />
+                            <span>Replace</span>
+                          </button>
                           <button
                             type="button"
                             disabled={busyId === r.id}

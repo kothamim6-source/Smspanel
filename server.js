@@ -186,6 +186,15 @@ function defaultStore() {
       lastReclaimedCount: 0,
       totalReclaimedCount: 0
     },
+    rangeAlertSettings: {
+      enabled: true,
+      downtimeMinutes: 60,
+      badReportThreshold: 2,
+      telegramAlertEnabled: false,
+      telegramChatId: "",
+      lastCheckedAt: null,
+      lastAlertedKeys: {}
+    },
     activity: [],
     liveFeed: [],
     webhookLogs: [],
@@ -212,6 +221,7 @@ function defaultAlertSettings() {
     webhookEnabled: false,
     webhookUrl: "",
     webhookSecret: "",
+    webhookLogs: [],
     sourcesFilter: [],
     lastTriggeredAt: null,
     lastStatus: "idle"
@@ -260,6 +270,15 @@ function normalizeUserRecord(raw) {
       webhookEnabled: Boolean(rawAlert.webhookEnabled),
       webhookUrl: String(rawAlert.webhookUrl || "").trim().slice(0, 300),
       webhookSecret: String(rawAlert.webhookSecret || "").slice(0, 128),
+      webhookLogs: Array.isArray(rawAlert.webhookLogs) ? rawAlert.webhookLogs.slice(0, 15).map((entry) => ({
+        id: String(entry.id || `whlog_${crypto.randomUUID().slice(0, 8)}`),
+        event: String(entry.event || "otp.received").slice(0, 40),
+        ok: Boolean(entry.ok),
+        statusCode: typeof entry.statusCode === "number" ? entry.statusCode : null,
+        latencyMs: typeof entry.latencyMs === "number" ? Math.max(0, Math.round(entry.latencyMs)) : 0,
+        error: typeof entry.error === "string" && entry.error ? entry.error.slice(0, 160) : null,
+        timestamp: typeof entry.timestamp === "string" ? entry.timestamp : (/* @__PURE__ */ new Date()).toISOString()
+      })) : [],
       sourcesFilter: Array.isArray(rawAlert.sourcesFilter) ? rawAlert.sourcesFilter.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 30) : [],
       lastTriggeredAt: typeof rawAlert.lastTriggeredAt === "string" ? rawAlert.lastTriggeredAt : null,
       lastStatus: String(rawAlert.lastStatus || "idle").slice(0, 120)
@@ -305,6 +324,11 @@ function loadStore() {
       retentionSettings: {
         ...base.retentionSettings,
         ...parsed.retentionSettings || {}
+      },
+      rangeAlertSettings: {
+        ...base.rangeAlertSettings,
+        ...parsed.rangeAlertSettings || {},
+        lastAlertedKeys: parsed.rangeAlertSettings?.lastAlertedKeys && typeof parsed.rangeAlertSettings.lastAlertedKeys === "object" && !Array.isArray(parsed.rangeAlertSettings.lastAlertedKeys) ? parsed.rangeAlertSettings.lastAlertedKeys : {}
       },
       activity: Array.isArray(parsed.activity) ? parsed.activity : [],
       webhookLogs: Array.isArray(parsed.webhookLogs) ? parsed.webhookLogs : [],
@@ -702,8 +726,11 @@ async function sendTelegramMessage(chatId, text) {
   }
 }
 async function sendUserWebhookPayload(url, secret, event, data) {
+  const startedAt = Date.now();
   const check = await validateOutboundWebhookUrl(url);
-  if (!check.ok || !check.url) return { ok: false, error: check.error || "Invalid webhook URL" };
+  if (!check.ok || !check.url) {
+    return { ok: false, latencyMs: Date.now() - startedAt, error: check.error || "Invalid webhook URL" };
+  }
   const body = JSON.stringify({
     event,
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
@@ -711,7 +738,8 @@ async function sendUserWebhookPayload(url, secret, event, data) {
   });
   const headers = {
     "Content-Type": "application/json",
-    "User-Agent": "19-20-SMS-Panel-Webhook/1.0"
+    "User-Agent": "19-20-SMS-Panel-Webhook/1.0",
+    "X-Panel-Event": event
   };
   if (secret) {
     const sig = crypto.createHmac("sha256", secret).update(body).digest("hex");
@@ -727,13 +755,165 @@ async function sendUserWebhookPayload(url, secret, event, data) {
       redirect: "error",
       signal: controller.signal
     });
-    if (!res.ok) return { ok: false, status: res.status, error: `Webhook returned HTTP ${res.status}` };
-    return { ok: true, status: res.status };
+    const latencyMs = Date.now() - startedAt;
+    if (!res.ok) return { ok: false, status: res.status, latencyMs, error: `Webhook returned HTTP ${res.status}` };
+    return { ok: true, status: res.status, latencyMs };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "Webhook delivery failed" };
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: err instanceof Error ? err.message : "Webhook delivery failed"
+    };
   } finally {
     clearTimeout(timeout);
   }
+}
+function recordUserWebhookLog(alerts, event, res) {
+  const entry = {
+    id: `whlog_${crypto.randomUUID().slice(0, 10)}`,
+    event,
+    ok: res.ok,
+    statusCode: typeof res.status === "number" ? res.status : null,
+    latencyMs: res.latencyMs,
+    error: res.ok ? null : (res.error || "Delivery failed").slice(0, 160),
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  const existing = Array.isArray(alerts.webhookLogs) ? alerts.webhookLogs : [];
+  alerts.webhookLogs = [entry, ...existing].slice(0, 15);
+}
+function maskSecretValue(secret) {
+  if (!secret) return "";
+  if (secret.length <= 10) return `${secret.slice(0, 2)}\u2022\u2022\u2022\u2022${secret.slice(-2)}`;
+  return `${secret.slice(0, 6)}\u2022\u2022\u2022\u2022\u2022\u2022${secret.slice(-4)}`;
+}
+function toPublicAlertSettings(a) {
+  return {
+    telegramEnabled: a.telegramEnabled,
+    telegramChatId: a.telegramChatId,
+    webhookEnabled: a.webhookEnabled,
+    webhookUrl: a.webhookUrl,
+    webhookSecretConfigured: Boolean(a.webhookSecret),
+    webhookSecretMasked: maskSecretValue(a.webhookSecret),
+    webhookLogs: Array.isArray(a.webhookLogs) ? a.webhookLogs.slice(0, 15) : [],
+    sourcesFilter: a.sourcesFilter,
+    lastTriggeredAt: a.lastTriggeredAt,
+    lastStatus: a.lastStatus
+  };
+}
+function evaluateRangeHealthAlerts(nowMs = Date.now()) {
+  const settings = store.rangeAlertSettings;
+  if (!settings || !settings.enabled) return [];
+  const downtimeMs = Math.max(10, Number(settings.downtimeMinutes) || 60) * 6e4;
+  const badThreshold = Math.max(1, Number(settings.badReportThreshold) || 2);
+  const cutoff24h = nowMs - 24 * 60 * 6e4;
+  const nowIso = new Date(nowMs).toISOString();
+  const alerts = [];
+  const rangeLastMsg = /* @__PURE__ */ new Map();
+  for (const m of store.messages) {
+    const cleanName = String(m.range_name || "General").trim() || "General";
+    const key = cleanName.toLowerCase();
+    const ts = Date.parse(m.received_at);
+    if (Number.isNaN(ts) || ts < cutoff24h) continue;
+    const prev = rangeLastMsg.get(key);
+    if (!prev) {
+      rangeLastMsg.set(key, { name: cleanName, lastMs: ts, count24h: 1 });
+    } else {
+      prev.count24h += 1;
+      if (ts > prev.lastMs) prev.lastMs = ts;
+    }
+  }
+  for (const [key, info] of rangeLastMsg.entries()) {
+    const silentMs = nowMs - info.lastMs;
+    if (silentMs >= downtimeMs) {
+      const silentMinutes = Math.floor(silentMs / 6e4);
+      const critical = silentMinutes >= Math.max(settings.downtimeMinutes * 3, 180);
+      alerts.push({
+        id: `rng_down_${key}`,
+        key: `downtime:${key}`,
+        kind: "downtime",
+        severity: critical ? "critical" : "warning",
+        rangeName: info.name,
+        title: `${info.name} has gone silent`,
+        detail: `No incoming SMS for ${silentMinutes}m (${info.count24h} msg in last 24h).`,
+        silentMinutes,
+        lastMessageAt: new Date(info.lastMs).toISOString(),
+        detectedAt: nowIso
+      });
+    }
+  }
+  const pendingByRange = /* @__PURE__ */ new Map();
+  for (const r of store.numberReports) {
+    if (r.status !== "pending") continue;
+    const cleanName = String(r.rangeName || "General").trim() || "General";
+    const key = cleanName.toLowerCase();
+    const ts = Date.parse(r.createdAt) || nowMs;
+    const prev = pendingByRange.get(key);
+    if (!prev) {
+      pendingByRange.set(key, { name: cleanName, count: 1, latestMs: ts });
+    } else {
+      prev.count += 1;
+      if (ts > prev.latestMs) prev.latestMs = ts;
+    }
+  }
+  for (const [key, info] of pendingByRange.entries()) {
+    if (info.count >= badThreshold) {
+      const critical = info.count >= badThreshold * 2;
+      alerts.push({
+        id: `rng_qual_${key}`,
+        key: `quality:${key}`,
+        kind: "quality",
+        severity: critical ? "critical" : "warning",
+        rangeName: info.name,
+        title: `${info.name} has high bad-number reports`,
+        detail: `${info.count} pending bad-number report(s) awaiting review (threshold: ${badThreshold}).`,
+        pendingBadCount: info.count,
+        lastMessageAt: rangeLastMsg.get(key) ? new Date(rangeLastMsg.get(key).lastMs).toISOString() : null,
+        detectedAt: nowIso
+      });
+    }
+  }
+  alerts.sort((a, b) => {
+    if (a.severity !== b.severity) return a.severity === "critical" ? -1 : 1;
+    if (a.kind !== b.kind) return a.kind === "downtime" ? -1 : 1;
+    return a.rangeName.localeCompare(b.rangeName);
+  });
+  return alerts;
+}
+var lastRangeAlertRunMs = 0;
+async function runRangeAlertCheck(force = false) {
+  const nowMs = Date.now();
+  if (!force && nowMs - lastRangeAlertRunMs < 11e4) {
+    return { alerts: evaluateRangeHealthAlerts(nowMs), notifiedCount: 0 };
+  }
+  lastRangeAlertRunMs = nowMs;
+  const settings = store.rangeAlertSettings;
+  const alerts = evaluateRangeHealthAlerts(nowMs);
+  settings.lastCheckedAt = new Date(nowMs).toISOString();
+  let notifiedCount = 0;
+  const cooldownMs = 6 * 60 * 6e4;
+  const tgToken = getEffectiveTelegramToken().token;
+  if (settings.enabled && settings.telegramAlertEnabled && settings.telegramChatId && tgToken) {
+    const newAlerts = alerts.filter((a) => {
+      const lastIso = settings.lastAlertedKeys?.[a.key];
+      const lastTs = lastIso ? Date.parse(lastIso) : 0;
+      return !lastTs || nowMs - lastTs >= cooldownMs || force;
+    });
+    if (newAlerts.length > 0) {
+      const lines = [
+        `Range Health Alert (${newAlerts.length})`,
+        ...newAlerts.slice(0, 8).map((a) => `\u2022 [${a.severity.toUpperCase()}] ${a.title} \u2014 ${a.detail}`)
+      ];
+      const tgRes = await sendTelegramMessage(settings.telegramChatId, lines.join("\n"));
+      if (tgRes.ok) {
+        notifiedCount = newAlerts.length;
+        for (const a of newAlerts) {
+          settings.lastAlertedKeys[a.key] = new Date(nowMs).toISOString();
+        }
+      }
+    }
+  }
+  schedulePersist();
+  return { alerts, notifiedCount };
 }
 function dispatchOtpAlerts(record) {
   const msgSourceLower = (record.source || "").toLowerCase();
@@ -775,6 +955,7 @@ function dispatchOtpAlerts(record) {
       }).then((res) => {
         alerts.lastTriggeredAt = (/* @__PURE__ */ new Date()).toISOString();
         alerts.lastStatus = res.ok ? "webhook_ok" : `webhook_err: ${(res.error || "").slice(0, 60)}`;
+        recordUserWebhookLog(alerts, "otp.received", res);
         schedulePersist();
       });
     }
@@ -1061,11 +1242,21 @@ function classifyRangeSuccess(pct, hasData) {
   if (pct >= 5) return { tier: "low", label: "Low" };
   return { tier: "very_low", label: "Very Low" };
 }
-function buildHotRangesData(limit = 25, sortBy = "active") {
+function getAvailableServices() {
+  const counts = /* @__PURE__ */ new Map();
+  for (const m of store.messages) {
+    const src = String(m.source || "").trim();
+    if (!src) continue;
+    counts.set(src, (counts.get(src) || 0) + 1);
+  }
+  return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 40).map(([src]) => src);
+}
+function buildHotRangesData(limit = 25, sortBy = "active", serviceFilter = "") {
   const now = Date.now();
   const cutoff1h = now - 60 * 60 * 1e3;
   const cutoff24h = now - 24 * 60 * 60 * 1e3;
   const assignedDigits = getAssignedNumbersSet();
+  const svcQuery = String(serviceFilter || "").trim().toLowerCase();
   const map = /* @__PURE__ */ new Map();
   const ensureEntry = (rawRange) => {
     const clean = String(rawRange || "General").trim() || "General";
@@ -1077,10 +1268,14 @@ function buildHotRangesData(limit = 25, sortBy = "active") {
         numbers: /* @__PURE__ */ new Set(),
         msgNumbers: /* @__PURE__ */ new Set(),
         otpNumbers: /* @__PURE__ */ new Set(),
+        svcMsgNumbers: /* @__PURE__ */ new Set(),
+        svcOtpNumbers: /* @__PURE__ */ new Set(),
         unassigned: 0,
         messages1h: 0,
         messages24h: 0,
         otps24h: 0,
+        svcMessages24h: 0,
+        svcOtps24h: 0,
         sources: /* @__PURE__ */ new Map(),
         lastMessageMs: 0
       };
@@ -1099,9 +1294,14 @@ function buildHotRangesData(limit = 25, sortBy = "active") {
   for (const m of store.messages) {
     const entry = ensureEntry(m.range_name);
     const digits = normalizeDigits(m.number) || m.number.trim();
+    const matchesSvc = svcQuery ? String(m.source || "").toLowerCase().includes(svcQuery) : false;
     if (digits) {
       entry.msgNumbers.add(digits);
       if (m.otpCode) entry.otpNumbers.add(digits);
+      if (matchesSvc) {
+        entry.svcMsgNumbers.add(digits);
+        if (m.otpCode) entry.svcOtpNumbers.add(digits);
+      }
     }
     const ts = Date.parse(m.received_at);
     if (!Number.isNaN(ts)) {
@@ -1109,6 +1309,10 @@ function buildHotRangesData(limit = 25, sortBy = "active") {
       if (ts >= cutoff24h) {
         entry.messages24h += 1;
         if (m.otpCode) entry.otps24h += 1;
+        if (matchesSvc) {
+          entry.svcMessages24h += 1;
+          if (m.otpCode) entry.svcOtps24h += 1;
+        }
         if (m.source) {
           entry.sources.set(m.source, (entry.sources.get(m.source) || 0) + 1);
         }
@@ -1120,9 +1324,9 @@ function buildHotRangesData(limit = 25, sortBy = "active") {
   }
   const enriched = Array.from(map.values()).map((entry) => {
     const denominator = entry.numbers.size > 0 ? entry.numbers.size : entry.msgNumbers.size;
-    const numbersWithOtpCount = entry.otpNumbers.size;
+    const numbersWithOtpCount = svcQuery ? entry.svcOtpNumbers.size : entry.otpNumbers.size;
     const successRatePct = denominator > 0 ? Math.min(100, Math.round(numbersWithOtpCount / denominator * 1e3) / 10) : 0;
-    const hasData = denominator > 0 && (entry.msgNumbers.size > 0 || entry.messages24h > 0);
+    const hasData = svcQuery ? entry.svcMsgNumbers.size > 0 || entry.svcMessages24h > 0 : denominator > 0 && (entry.msgNumbers.size > 0 || entry.messages24h > 0);
     const { tier, label } = classifyRangeSuccess(successRatePct, hasData);
     return {
       entry,
@@ -1132,7 +1336,14 @@ function buildHotRangesData(limit = 25, sortBy = "active") {
       successLabel: label
     };
   });
-  enriched.sort((a, b) => {
+  const filtered = svcQuery ? enriched.filter(
+    (item) => item.entry.svcMessages24h > 0 || item.entry.svcMsgNumbers.size > 0
+  ) : enriched;
+  filtered.sort((a, b) => {
+    if (svcQuery) {
+      if (b.entry.svcOtps24h !== a.entry.svcOtps24h) return b.entry.svcOtps24h - a.entry.svcOtps24h;
+      if (b.successRatePct !== a.successRatePct) return b.successRatePct - a.successRatePct;
+    }
     if (sortBy === "rate") {
       if (b.successRatePct !== a.successRatePct) return b.successRatePct - a.successRatePct;
       if (b.numbersWithOtpCount !== a.numbersWithOtpCount) return b.numbersWithOtpCount - a.numbersWithOtpCount;
@@ -1143,7 +1354,7 @@ function buildHotRangesData(limit = 25, sortBy = "active") {
     if (b.entry.lastMessageMs !== a.entry.lastMessageMs) return b.entry.lastMessageMs - a.entry.lastMessageMs;
     return b.entry.numbers.size - a.entry.numbers.size;
   });
-  return enriched.slice(0, Math.max(1, limit)).map(({ entry, numbersWithOtpCount, successRatePct, successTier, successLabel }) => ({
+  return filtered.slice(0, Math.max(1, limit)).map(({ entry, numbersWithOtpCount, successRatePct, successTier, successLabel }) => ({
     rangeName: entry.rangeName,
     numberCount: entry.numbers.size,
     unassignedCount: entry.unassigned,
@@ -1154,6 +1365,9 @@ function buildHotRangesData(limit = 25, sortBy = "active") {
     successRatePct,
     successTier,
     successLabel,
+    serviceFiltered: svcQuery ? serviceFilter.trim() : null,
+    serviceOtps24h: svcQuery ? entry.svcOtps24h : void 0,
+    serviceMessages24h: svcQuery ? entry.svcMessages24h : void 0,
     topSources: Array.from(entry.sources.entries()).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([src]) => src),
     lastMessageAt: entry.lastMessageMs > 0 ? new Date(entry.lastMessageMs).toISOString() : null
   }));
@@ -1893,6 +2107,7 @@ setInterval(() => {
   try {
     runAutoExpiryCleanup(false);
     runAutoReclaim(false);
+    void runRangeAlertCheck(false);
   } catch {
   }
 }, 60 * 1e3);
@@ -2509,22 +2724,51 @@ app.get("/api/dashboard/overview", requireAuth, (req, res) => {
 function enrichNumbersWithUserMeta(user, list) {
   const metaMap = user.numberMeta || {};
   const otpCounts = /* @__PURE__ */ new Map();
+  const latestOtp = /* @__PURE__ */ new Map();
   for (const m of store.messages) {
     if (!m.otpCode) continue;
     const d = normalizeDigits(m.number) || m.number;
     otpCounts.set(d, (otpCounts.get(d) || 0) + 1);
+    const ts = Date.parse(m.received_at);
+    if (!Number.isNaN(ts) && ts > (latestOtp.get(d) || 0)) {
+      latestOtp.set(d, ts);
+    }
   }
+  const reclaimEnabled = Boolean(store.retentionSettings.autoReclaimEnabled && user.role !== "admin");
+  const reclaimHours = Math.max(1, Number(store.retentionSettings.autoReclaimHours) || 24);
+  const reclaimWindowMs = reclaimHours * 60 * 60 * 1e3;
+  const fallbackIso = user.lastActiveAt || user.createdAt;
+  const now = Date.now();
   return list.map((n) => {
     const digits = normalizeDigits(n.number) || n.number;
     const meta = metaMap[digits];
+    const assignedIso = user.assignedNumberAt?.[digits] || fallbackIso;
+    const assignedMs = Date.parse(assignedIso);
+    const lastOtpMs = latestOtp.get(digits) || 0;
+    let reclaimAt = null;
+    let reclaimRemainingMs = null;
+    let reclaimProtected = false;
+    if (reclaimEnabled && !Number.isNaN(assignedMs)) {
+      if (lastOtpMs >= assignedMs) {
+        reclaimProtected = true;
+      } else {
+        const atMs = assignedMs + reclaimWindowMs;
+        reclaimAt = new Date(atMs).toISOString();
+        reclaimRemainingMs = Math.max(0, atMs - now);
+      }
+    }
     return {
       ...n,
       otp_count: otpCounts.get(digits) || 0,
+      last_otp_at: lastOtpMs > 0 ? new Date(lastOtpMs).toISOString() : null,
       tag: meta?.tag || "",
       note: meta?.note || "",
       flagged: Boolean(meta?.flagged),
       flagReason: meta?.flagReason || "",
-      flaggedAt: meta?.flaggedAt || null
+      flaggedAt: meta?.flaggedAt || null,
+      reclaimAt,
+      reclaimRemainingMs,
+      reclaimProtected
     };
   });
 }
@@ -2551,52 +2795,24 @@ function filterEnrichedNumbers(user, opts) {
     return true;
   });
 }
-app.get("/api/dashboard/numbers", requireAuth, (req, res) => {
-  const user = req.authUser;
-  const search = String(req.query.search || "").trim();
-  const tag = String(req.query.tag || "").trim();
-  const flaggedOnly = req.query.flagged === "1" || req.query.flagged === "true";
-  const page = Math.max(1, Number(req.query.page) || 1);
-  const perPage = Math.min(100, Math.max(1, Number(req.query.per_page) || 25));
-  const filtered = filterEnrichedNumbers(user, { search, tag, flaggedOnly });
-  const total = filtered.length;
-  const lastPage = Math.max(1, Math.ceil(total / perPage));
-  const safePage = Math.min(page, lastPage);
-  const slice = filtered.slice((safePage - 1) * perPage, safePage * perPage);
-  res.json({
-    success: true,
-    data: slice,
-    availableTags: getUserAvailableTags(user),
-    flaggedCount: enrichNumbersWithUserMeta(user, filterNumbersForUser(user, store.numbers)).filter((n) => n.flagged).length,
-    allocation: {
-      mode: user.allocationMode,
-      allowedRanges: user.allowedRanges,
-      allowedNumbers: user.allowedNumbers
-    },
-    pagination: { current_page: safePage, per_page: perPage, total, last_page: lastPage }
-  });
-});
-app.put("/api/dashboard/numbers/meta", requireAuth, (req, res) => {
-  const user = req.authUser;
-  const rawNumber = String(req.body?.number || "").trim();
+function applyUserNumberMetaUpdate(user, input) {
+  const rawNumber = String(input.number || "").trim();
   const digits = normalizeDigits(rawNumber);
   if (!digits) {
-    res.status(400).json({ success: false, error: { code: "INVALID_NUMBER", message: "Valid phone number is required." } });
-    return;
+    return { ok: false, status: 400, code: "INVALID_NUMBER", message: "Valid phone number is required." };
   }
   const matched = store.numbers.find((n) => (normalizeDigits(n.number) || n.number) === digits);
-  const rangeName = matched?.range_name || String(req.body?.rangeName || "").trim() || "General";
+  const rangeName = matched?.range_name || String(input.rangeName || "").trim() || "General";
   if (!canUserAccessNumber(user, matched?.number || rawNumber, rangeName)) {
-    res.status(403).json({ success: false, error: { code: "FORBIDDEN", message: "You do not have access to this number." } });
-    return;
+    return { ok: false, status: 403, code: "FORBIDDEN", message: "You do not have access to this number." };
   }
   if (!user.numberMeta) user.numberMeta = {};
   const existing = user.numberMeta[digits] || { updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-  const nextTag = req.body?.tag !== void 0 ? String(req.body.tag || "").trim().slice(0, 40) : existing.tag || "";
-  const nextNote = req.body?.note !== void 0 ? String(req.body.note || "").trim().slice(0, 240) : existing.note || "";
-  const nextFlagged = typeof req.body?.flagged === "boolean" ? req.body.flagged : Boolean(existing.flagged);
-  const nextReason = req.body?.flagReason !== void 0 ? String(req.body.flagReason || "").trim().slice(0, 120) : existing.flagReason || "";
+  const nextTag = input.tag !== void 0 ? String(input.tag || "").trim().slice(0, 40) : existing.tag || "";
+  const nextNote = input.note !== void 0 ? String(input.note || "").trim().slice(0, 240) : existing.note || "";
+  const nextFlagged = typeof input.flagged === "boolean" ? input.flagged : Boolean(existing.flagged);
+  const nextReason = input.flagReason !== void 0 ? String(input.flagReason || "").trim().slice(0, 120) : existing.flagReason || "";
   const updatedMeta = {
     tag: nextTag,
     note: nextNote,
@@ -2613,8 +2829,8 @@ app.put("/api/dashboard/numbers/meta", requireAuth, (req, res) => {
   const pendingIdx = store.numberReports.findIndex(
     (r) => r.userId === user.id && normalizeDigits(r.number) === digits && r.status === "pending"
   );
+  const cleanNum = matched?.number || rawNumber;
   if (nextFlagged) {
-    const cleanNum = matched?.number || rawNumber;
     if (pendingIdx >= 0) {
       store.numberReports[pendingIdx].reason = updatedMeta.flagReason || "Not receiving OTP";
       store.numberReports[pendingIdx].note = updatedMeta.note || "";
@@ -2647,11 +2863,58 @@ app.put("/api/dashboard/numbers/meta", requireAuth, (req, res) => {
     store.numberReports.splice(pendingIdx, 1);
   }
   persistStoreImmediate();
-  res.json({
-    success: true,
-    number: matched?.number || rawNumber,
+  return {
+    ok: true,
+    number: cleanNum,
     meta: updatedMeta,
     availableTags: getUserAvailableTags(user)
+  };
+}
+app.get("/api/dashboard/numbers", requireAuth, (req, res) => {
+  const user = req.authUser;
+  const search = String(req.query.search || "").trim();
+  const tag = String(req.query.tag || "").trim();
+  const flaggedOnly = req.query.flagged === "1" || req.query.flagged === "true";
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const perPage = Math.min(100, Math.max(1, Number(req.query.per_page) || 25));
+  const filtered = filterEnrichedNumbers(user, { search, tag, flaggedOnly });
+  const total = filtered.length;
+  const lastPage = Math.max(1, Math.ceil(total / perPage));
+  const safePage = Math.min(page, lastPage);
+  const slice = filtered.slice((safePage - 1) * perPage, safePage * perPage);
+  res.json({
+    success: true,
+    data: slice,
+    availableTags: getUserAvailableTags(user),
+    flaggedCount: enrichNumbersWithUserMeta(user, filterNumbersForUser(user, store.numbers)).filter((n) => n.flagged).length,
+    autoReclaimEnabled: Boolean(store.retentionSettings.autoReclaimEnabled),
+    autoReclaimHours: Number(store.retentionSettings.autoReclaimHours) || 24,
+    allocation: {
+      mode: user.allocationMode,
+      allowedRanges: user.allowedRanges,
+      allowedNumbers: user.allowedNumbers
+    },
+    pagination: { current_page: safePage, per_page: perPage, total, last_page: lastPage }
+  });
+});
+app.put("/api/dashboard/numbers/meta", requireAuth, (req, res) => {
+  const result = applyUserNumberMetaUpdate(req.authUser, {
+    number: String(req.body?.number || ""),
+    rangeName: req.body?.rangeName !== void 0 ? String(req.body.rangeName || "") : void 0,
+    tag: req.body?.tag !== void 0 ? String(req.body.tag || "") : void 0,
+    note: req.body?.note !== void 0 ? String(req.body.note || "") : void 0,
+    flagged: typeof req.body?.flagged === "boolean" ? req.body.flagged : void 0,
+    flagReason: req.body?.flagReason !== void 0 ? String(req.body.flagReason || "") : void 0
+  });
+  if (!result.ok) {
+    res.status(result.status).json({ success: false, error: { code: result.code, message: result.message } });
+    return;
+  }
+  res.json({
+    success: true,
+    number: result.number,
+    meta: result.meta,
+    availableTags: result.availableTags
   });
 });
 app.get("/api/dashboard/numbers/export", requireAuth, (req, res) => {
@@ -2704,12 +2967,13 @@ app.post("/api/admin/number-reports/:id/review", requireAdmin, (req, res) => {
   }
   const action = String(req.body?.action || "").trim();
   const adminNote = String(req.body?.adminNote || "").trim().slice(0, 240);
-  if (!["dismiss", "remove_user", "remove_global"].includes(action)) {
+  if (!["dismiss", "remove_user", "remove_global", "replace_user"].includes(action)) {
     res.status(400).json({ success: false, error: { code: "INVALID_ACTION", message: "Invalid review action." } });
     return;
   }
   const digits = normalizeDigits(report.number);
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  let replacedWith = null;
   if (action === "dismiss") {
     report.status = "dismissed";
   } else if (action === "remove_user") {
@@ -2719,6 +2983,45 @@ app.post("/api/admin/number-reports/:id/review", requireAdmin, (req, res) => {
       if (targetUser.assignedNumberAt && digits) delete targetUser.assignedNumberAt[digits];
       if (targetUser.numberMeta && digits) delete targetUser.numberMeta[digits];
     }
+    report.status = "removed";
+  } else if (action === "replace_user") {
+    const targetUser = store.users.find((u) => u.id === report.userId);
+    if (!targetUser) {
+      res.status(404).json({ success: false, error: { code: "USER_NOT_FOUND", message: "Reported user not found." } });
+      return;
+    }
+    const targetRangeLower = String(report.rangeName || "").trim().toLowerCase();
+    const assignedSet = getAssignedNumbersSet();
+    const excludedBadDigits = new Set(
+      store.numberReports.filter((r) => r.userId === targetUser.id && r.status !== "dismissed").map((r) => normalizeDigits(r.number) || r.number.trim()).filter(Boolean)
+    );
+    excludedBadDigits.add(digits);
+    const candidate = store.numbers.find((n) => {
+      const nDigits = normalizeDigits(n.number) || n.number.trim();
+      if (!nDigits || excludedBadDigits.has(nDigits)) return false;
+      if (assignedSet.has(nDigits)) return false;
+      if (targetRangeLower && String(n.range_name || "").trim().toLowerCase() !== targetRangeLower) return false;
+      return true;
+    });
+    if (!candidate) {
+      res.status(409).json({
+        success: false,
+        error: {
+          code: "NO_FREE_NUMBER",
+          message: `No unassigned free number is currently available in ${report.rangeName || "this range"}.`
+        }
+      });
+      return;
+    }
+    const candDigits = normalizeDigits(candidate.number) || candidate.number.trim();
+    targetUser.allowedNumbers = targetUser.allowedNumbers.filter((n) => normalizeDigits(n) !== digits);
+    if (targetUser.assignedNumberAt && digits) delete targetUser.assignedNumberAt[digits];
+    if (targetUser.numberMeta && digits) delete targetUser.numberMeta[digits];
+    targetUser.allowedNumbers.push(candidate.number);
+    if (!targetUser.assignedNumberAt) targetUser.assignedNumberAt = {};
+    targetUser.assignedNumberAt[candDigits] = nowIso;
+    replacedWith = candidate.number;
+    report.replacedWith = candidate.number;
     report.status = "removed";
   } else if (action === "remove_global") {
     store.numbers = store.numbers.filter((n) => (normalizeDigits(n.number) || n.number) !== digits);
@@ -2743,10 +3046,10 @@ app.post("/api/admin/number-reports/:id/review", requireAdmin, (req, res) => {
   broadcastOverviewToClients();
   pushActivity({
     type: "system",
-    title: action === "dismiss" ? "Number report dismissed" : "Reported bad number removed",
-    detail: action === "dismiss" ? `Dismissed report for ${report.number}` : action === "remove_user" ? `Removed ${report.number} from ${report.username}'s allocation` : `Deleted ${report.number} globally from pool and all users`
+    title: action === "dismiss" ? "Number report dismissed" : action === "replace_user" ? "Bad number replaced" : "Reported bad number removed",
+    detail: action === "dismiss" ? `Dismissed report for ${report.number}` : action === "replace_user" ? `Replaced ${report.number} with ${replacedWith} for ${report.username}` : action === "remove_user" ? `Removed ${report.number} from ${report.username}'s allocation` : `Deleted ${report.number} globally from pool and all users`
   });
-  res.json({ success: true, report });
+  res.json({ success: true, report, replacedWith });
 });
 app.get("/api/dashboard/messages", requireAuth, (req, res) => {
   const user = req.authUser;
@@ -3080,7 +3383,12 @@ function getAvailableNumbersForRange(rangeName, targetUserId, excludeOthers = tr
 }
 app.get("/api/dashboard/hot-ranges", requireAuth, (req, res) => {
   const sortBy = req.query.sort === "rate" ? "rate" : "active";
-  res.json({ success: true, ranges: buildHotRangesData(50, sortBy) });
+  const service = String(req.query.service || "").trim();
+  res.json({
+    success: true,
+    ranges: buildHotRangesData(50, sortBy, service),
+    availableServices: getAvailableServices()
+  });
 });
 app.get("/api/dashboard/live-feed", requireAuth, (req, res) => {
   const limit = Number(req.query.limit) || 60;
@@ -3252,15 +3560,76 @@ app.post("/api/admin/number-requests/:id/review", requireAdmin, (req, res) => {
   });
   res.json({ success: true, request, user: toPublicUser(targetUser) });
 });
+app.post("/api/v1/numbers/flag", requireUserApiKey, (req, res) => {
+  const startedAtMs = Date.now();
+  const user = req.authUser;
+  const flagged = typeof req.body?.flagged === "boolean" ? req.body.flagged : true;
+  const result = applyUserNumberMetaUpdate(user, {
+    number: String(req.body?.number || ""),
+    rangeName: req.body?.rangeName !== void 0 ? String(req.body.rangeName || "") : void 0,
+    tag: req.body?.tag !== void 0 ? String(req.body.tag || "") : void 0,
+    note: req.body?.note !== void 0 ? String(req.body.note || "") : void 0,
+    flagged,
+    flagReason: req.body?.reason !== void 0 ? String(req.body.reason || "") : req.body?.flagReason !== void 0 ? String(req.body.flagReason || "") : void 0
+  });
+  if (!result.ok) {
+    recordUserApiUsage(user, "/api/v1/numbers/flag", result.status, 0);
+    recordDetailedApiLog({ user, req, statusCode: result.status, otpsReturned: 0, errorCode: result.code, startedAtMs });
+    res.status(result.status).json({ success: false, error: { code: result.code, message: result.message } });
+    return;
+  }
+  recordUserApiUsage(user, "/api/v1/numbers/flag", 200, 0);
+  recordDetailedApiLog({ user, req, statusCode: 200, otpsReturned: 0, startedAtMs });
+  res.json({
+    success: true,
+    number: result.number,
+    meta: result.meta
+  });
+});
+app.get("/api/v1/numbers/export", requireUserApiKey, (req, res) => {
+  const startedAtMs = Date.now();
+  const user = req.authUser;
+  const format = String(req.query.format || "csv").toLowerCase() === "txt" ? "txt" : "csv";
+  const search = String(req.query.search || "").trim();
+  const tag = String(req.query.tag || "").trim();
+  const flaggedOnly = req.query.flagged === "1" || req.query.flagged === "true";
+  const rows = filterEnrichedNumbers(user, { search, tag, flaggedOnly });
+  recordUserApiUsage(user, "/api/v1/numbers/export", 200, 0);
+  recordDetailedApiLog({ user, req, statusCode: 200, otpsReturned: 0, startedAtMs });
+  if (format === "txt") {
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="my-numbers.txt"');
+    res.send(rows.map((n) => n.number).join("\n"));
+    return;
+  }
+  const header = ["Number", "Range", "OTPs", "Service Tag", "Note", "Flagged", "Flag Reason", "Assigned At", "Reclaim At"];
+  const csvLines = rows.map(
+    (n) => [
+      n.number,
+      n.range_name,
+      n.otp_count ?? 0,
+      n.tag || "",
+      n.note || "",
+      n.flagged ? "yes" : "no",
+      n.flagReason || "",
+      n.assigned_at || "",
+      n.reclaimAt || ""
+    ].map(sanitizeCsvCell).join(",")
+  );
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", 'attachment; filename="my-numbers.csv"');
+  res.send([header.join(","), ...csvLines].join("\n"));
+});
 app.get("/api/v1/hot-ranges", requireUserApiKey, (req, res) => {
   const startedAtMs = Date.now();
   const user = req.authUser;
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
   const sortBy = req.query.sort === "rate" ? "rate" : "active";
-  const ranges = buildHotRangesData(limit, sortBy);
+  const service = String(req.query.service || "").trim();
+  const ranges = buildHotRangesData(limit, sortBy, service);
   recordUserApiUsage(user, "/api/v1/hot-ranges", 200, 0);
   recordDetailedApiLog({ user, req, statusCode: 200, otpsReturned: 0, startedAtMs });
-  res.json({ success: true, data: ranges });
+  res.json({ success: true, availableServices: getAvailableServices(), data: ranges });
 });
 app.get("/api/v1/number-requests", requireUserApiKey, (req, res) => {
   const startedAtMs = Date.now();
@@ -4228,20 +4597,10 @@ app.delete("/api/admin/pricing/ranges/:name", requireAdmin, (req, res) => {
 });
 app.get("/api/alerts/settings", requireAuth, (req, res) => {
   const user = req.authUser;
-  const a = user.alertSettings;
   res.json({
     success: true,
     telegramBotConfigured: getEffectiveTelegramToken().source !== "none",
-    settings: {
-      telegramEnabled: a.telegramEnabled,
-      telegramChatId: a.telegramChatId,
-      webhookEnabled: a.webhookEnabled,
-      webhookUrl: a.webhookUrl,
-      webhookSecretConfigured: Boolean(a.webhookSecret),
-      sourcesFilter: a.sourcesFilter,
-      lastTriggeredAt: a.lastTriggeredAt,
-      lastStatus: a.lastStatus
-    }
+    settings: toPublicAlertSettings(user.alertSettings)
   });
 });
 app.put("/api/alerts/settings", requireAuth, async (req, res) => {
@@ -4294,16 +4653,18 @@ app.put("/api/alerts/settings", requireAuth, async (req, res) => {
   res.json({
     success: true,
     telegramBotConfigured: getEffectiveTelegramToken().source !== "none",
-    settings: {
-      telegramEnabled: a.telegramEnabled,
-      telegramChatId: a.telegramChatId,
-      webhookEnabled: a.webhookEnabled,
-      webhookUrl: a.webhookUrl,
-      webhookSecretConfigured: Boolean(a.webhookSecret),
-      sourcesFilter: a.sourcesFilter,
-      lastTriggeredAt: a.lastTriggeredAt,
-      lastStatus: a.lastStatus
-    }
+    settings: toPublicAlertSettings(a)
+  });
+});
+app.post("/api/alerts/webhook/rotate-secret", requireAuth, (req, res) => {
+  const user = req.authUser;
+  const newSecret = `whsec_${crypto.randomBytes(20).toString("hex")}`;
+  user.alertSettings.webhookSecret = newSecret;
+  persistStoreImmediate();
+  res.json({
+    success: true,
+    secret: newSecret,
+    settings: toPublicAlertSettings(user.alertSettings)
   });
 });
 app.post("/api/alerts/test-telegram", requireAuth, async (req, res) => {
@@ -4335,12 +4696,107 @@ app.post("/api/alerts/test-webhook", requireAuth, async (req, res) => {
   });
   user.alertSettings.lastTriggeredAt = (/* @__PURE__ */ new Date()).toISOString();
   user.alertSettings.lastStatus = result.ok ? "webhook_test_ok" : `webhook_test_err: ${(result.error || "").slice(0, 60)}`;
+  recordUserWebhookLog(user.alertSettings, "otp.test", result);
   schedulePersist();
   if (!result.ok) {
     res.status(400).json({ success: false, error: { code: "WEBHOOK_FAILED", message: result.error } });
     return;
   }
-  res.json({ success: true, message: `Webhook delivered (HTTP ${result.status}).` });
+  res.json({ success: true, message: `Webhook delivered (HTTP ${result.status}, ${result.latencyMs}ms).` });
+});
+app.get("/api/admin/range-alerts", requireAdmin, (_req, res) => {
+  const alerts = evaluateRangeHealthAlerts();
+  const s = store.rangeAlertSettings;
+  res.json({
+    success: true,
+    telegramBotConfigured: getEffectiveTelegramToken().source !== "none",
+    settings: {
+      enabled: s.enabled,
+      downtimeMinutes: s.downtimeMinutes,
+      badReportThreshold: s.badReportThreshold,
+      telegramAlertEnabled: s.telegramAlertEnabled,
+      telegramChatId: s.telegramChatId,
+      lastCheckedAt: s.lastCheckedAt
+    },
+    alerts,
+    summary: {
+      total: alerts.length,
+      critical: alerts.filter((a) => a.severity === "critical").length,
+      downtime: alerts.filter((a) => a.kind === "downtime").length,
+      quality: alerts.filter((a) => a.kind === "quality").length
+    }
+  });
+});
+app.put("/api/admin/range-alerts", requireAdmin, (req, res) => {
+  const s = store.rangeAlertSettings;
+  if (typeof req.body?.enabled === "boolean") s.enabled = req.body.enabled;
+  if (req.body?.downtimeMinutes !== void 0) {
+    const num = Math.round(Number(req.body.downtimeMinutes));
+    if (!Number.isFinite(num) || num < 10 || num > 1440) {
+      res.status(400).json({ success: false, error: { code: "INVALID_THRESHOLD", message: "Downtime threshold must be between 10 and 1440 minutes." } });
+      return;
+    }
+    s.downtimeMinutes = num;
+  }
+  if (req.body?.badReportThreshold !== void 0) {
+    const num = Math.round(Number(req.body.badReportThreshold));
+    if (!Number.isFinite(num) || num < 1 || num > 50) {
+      res.status(400).json({ success: false, error: { code: "INVALID_THRESHOLD", message: "Bad-number report threshold must be between 1 and 50." } });
+      return;
+    }
+    s.badReportThreshold = num;
+  }
+  if (typeof req.body?.telegramAlertEnabled === "boolean") {
+    s.telegramAlertEnabled = req.body.telegramAlertEnabled;
+  }
+  if (typeof req.body?.telegramChatId === "string") {
+    const cleanChatId = req.body.telegramChatId.trim().slice(0, 64);
+    if (cleanChatId && !/^-?\d{5,20}$|^@[a-zA-Z0-9_]{5,32}$/.test(cleanChatId)) {
+      res.status(400).json({
+        success: false,
+        error: { code: "INVALID_TELEGRAM_CHAT_ID", message: "Invalid Telegram chat ID." }
+      });
+      return;
+    }
+    s.telegramChatId = cleanChatId;
+  }
+  persistStoreImmediate();
+  const alerts = evaluateRangeHealthAlerts();
+  res.json({
+    success: true,
+    telegramBotConfigured: getEffectiveTelegramToken().source !== "none",
+    settings: {
+      enabled: s.enabled,
+      downtimeMinutes: s.downtimeMinutes,
+      badReportThreshold: s.badReportThreshold,
+      telegramAlertEnabled: s.telegramAlertEnabled,
+      telegramChatId: s.telegramChatId,
+      lastCheckedAt: s.lastCheckedAt
+    },
+    alerts,
+    summary: {
+      total: alerts.length,
+      critical: alerts.filter((a) => a.severity === "critical").length,
+      downtime: alerts.filter((a) => a.kind === "downtime").length,
+      quality: alerts.filter((a) => a.kind === "quality").length
+    }
+  });
+});
+app.post("/api/admin/range-alerts/check", requireAdmin, async (_req, res) => {
+  const result = await runRangeAlertCheck(true);
+  const s = store.rangeAlertSettings;
+  res.json({
+    success: true,
+    notifiedCount: result.notifiedCount,
+    alerts: result.alerts,
+    lastCheckedAt: s.lastCheckedAt,
+    summary: {
+      total: result.alerts.length,
+      critical: result.alerts.filter((a) => a.severity === "critical").length,
+      downtime: result.alerts.filter((a) => a.kind === "downtime").length,
+      quality: result.alerts.filter((a) => a.kind === "quality").length
+    }
+  });
 });
 app.get("/api/admin/telegram", requireAdmin, (_req, res) => {
   const { token, source } = getEffectiveTelegramToken();

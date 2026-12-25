@@ -24,6 +24,7 @@ import {
   HardDrive,
   Phone,
   Flag,
+  Activity,
 } from "lucide-react";
 import { apiRequest, formatDateTime, formatRelativeTime } from "../api";
 import type {
@@ -42,6 +43,7 @@ import { AdminSupportPanel } from "./AdminSupportPanel";
 import { AdminBackupPanel } from "./AdminBackupPanel";
 import { AdminNumberRequestsPanel } from "./AdminNumberRequestsPanel";
 import { AdminNumberReportsPanel } from "./AdminNumberReportsPanel";
+import { AdminRangeHealthPanel } from "./AdminRangeHealthPanel";
 
 const PERF_BADGE_CLASS: Record<PerformanceTier, string> = {
   none: "bg-slate-800/80 text-slate-400 border-slate-700/70",
@@ -56,6 +58,7 @@ const PERF_BADGE_CLASS: Record<PerformanceTier, string> = {
 export type AdminSubTab =
   | "requests"
   | "flagged"
+  | "health"
   | "users"
   | "billing"
   | "apilogs"
@@ -785,6 +788,7 @@ export function AdminTab({
           {[
             { id: "requests" as AdminSubTab, label: "Number Requests", icon: Phone },
             { id: "flagged" as AdminSubTab, label: "Bad Numbers", icon: Flag },
+            { id: "health" as AdminSubTab, label: "Range Health", icon: Activity },
             { id: "users" as AdminSubTab, label: "Users & Allocation", icon: Users },
             { id: "billing" as AdminSubTab, label: "Billing & Deposits", icon: Wallet },
             { id: "apilogs" as AdminSubTab, label: "API Logs", icon: ScrollText },
@@ -894,6 +898,9 @@ export function AdminTab({
           }}
         />
       )}
+
+      {/* ---------------- RANGE HEALTH ALERTS SUB-TAB ---------------- */}
+      {subTab === "health" && <AdminRangeHealthPanel />}
 
       {/* ---------------- USERS & ALLOCATION SUB-TAB ---------------- */}
       {subTab === "users" && (
