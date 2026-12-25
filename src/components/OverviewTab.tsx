@@ -2,15 +2,89 @@ import { useState } from "react";
 import {
   AreaChart,
   Area,
+  BarChart,
+  Bar,
+  Cell,
   XAxis,
   YAxis,
   Tooltip,
   ResponsiveContainer,
   CartesianGrid,
 } from "recharts";
-import { ArrowRight, RefreshCw, Megaphone, Flame, Copy, Check, Send } from "lucide-react";
+import {
+  ArrowRight,
+  RefreshCw,
+  Megaphone,
+  Flame,
+  Copy,
+  Check,
+  Send,
+  AlertTriangle,
+  TrendingUp,
+} from "lucide-react";
 import { formatRelativeTime } from "../api";
-import type { OverviewResponse } from "../types";
+import type { OverviewResponse, PerformanceTier } from "../types";
+
+const TIER_STEPS: Array<{
+  tier: PerformanceTier;
+  label: string;
+  range: string;
+  activeClass: string;
+  barColor: string;
+}> = [
+  {
+    tier: "danger",
+    label: "Danger",
+    range: "< 5%",
+    activeClass: "bg-red-950/70 border-red-500 text-red-200",
+    barColor: "#EF4444",
+  },
+  {
+    tier: "very_low",
+    label: "Very Low",
+    range: "5–14%",
+    activeClass: "bg-orange-950/60 border-orange-500 text-orange-200",
+    barColor: "#F97316",
+  },
+  {
+    tier: "low",
+    label: "Low",
+    range: "15–29%",
+    activeClass: "bg-amber-950/60 border-amber-500 text-amber-200",
+    barColor: "#F59E0B",
+  },
+  {
+    tier: "medium",
+    label: "Medium",
+    range: "30–49%",
+    activeClass: "bg-blue-950/60 border-blue-500 text-blue-200",
+    barColor: "#3B82F6",
+  },
+  {
+    tier: "good",
+    label: "Good",
+    range: "50–74%",
+    activeClass: "bg-emerald-950/60 border-emerald-500 text-emerald-200",
+    barColor: "#10B981",
+  },
+  {
+    tier: "excellent",
+    label: "High",
+    range: "75%+",
+    activeClass: "bg-violet-950/60 border-violet-500 text-violet-200",
+    barColor: "#8B5CF6",
+  },
+];
+
+const TIER_BADGE_MAP: Record<PerformanceTier, string> = {
+  none: "bg-slate-800/80 border-slate-700/70 text-slate-300",
+  danger: "bg-red-950/70 border-red-600/80 text-red-200",
+  very_low: "bg-orange-950/60 border-orange-600/70 text-orange-200",
+  low: "bg-amber-950/60 border-amber-600/70 text-amber-200",
+  medium: "bg-blue-950/60 border-blue-600/70 text-blue-200",
+  good: "bg-emerald-950/60 border-emerald-600/70 text-emerald-200",
+  excellent: "bg-violet-950/60 border-violet-600/70 text-violet-200",
+};
 
 interface OverviewTabProps {
   overview: OverviewResponse | null;
@@ -21,6 +95,7 @@ interface OverviewTabProps {
   onGoToAdminApi: () => void;
   onFilterNumber: (num: string) => void;
   onRequestRange?: (rangeName: string) => void;
+  onOpenLiveFeed?: () => void;
 }
 
 export function OverviewTab({
@@ -32,8 +107,10 @@ export function OverviewTab({
   onGoToAdminApi,
   onFilterNumber,
   onRequestRange,
+  onOpenLiveFeed,
 }: OverviewTabProps) {
   const [copiedRange, setCopiedRange] = useState<string | null>(null);
+  const [panelView, setPanelView] = useState<"feed" | "system">("feed");
 
   async function copyRange(rangeName: string) {
     try {
@@ -180,6 +257,183 @@ export function OverviewTab({
         </div>
       </div>
 
+      {/* Per-user Number Efficiency & OTP Performance */}
+      {data?.performance && (() => {
+        const perf = data.performance;
+        const barColor =
+          TIER_STEPS.find((s) => s.tier === perf.tier)?.barColor ?? "#64748B";
+        const chartRows = [
+          { name: "Assigned", count: perf.assignedNumbersCount, fill: "#3B82F6" },
+          { name: "Active (OTP)", count: perf.numbersWithOtpCount, fill: "#10B981" },
+          {
+            name: "Unused",
+            count: perf.wastedNumbersCount,
+            fill: perf.tier === "danger" ? "#EF4444" : "#64748B",
+          },
+        ];
+        return (
+          <section className="rounded-xl bg-[#0F1629] border border-[#1E2A45] p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                {perf.tier === "danger" ? (
+                  <AlertTriangle className="h-5 w-5 text-red-400 shrink-0 mt-0.5" />
+                ) : (
+                  <TrendingUp className="h-5 w-5 text-blue-400 shrink-0 mt-0.5" />
+                )}
+                <div>
+                  <h2 className="text-sm font-semibold text-white">
+                    Number Efficiency & OTP Conversion
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    {perf.hint}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                <span className="text-2xl font-semibold font-mono text-white tabular-nums">
+                  {perf.conversionPct}%
+                </span>
+                <span
+                  className={`px-2.5 py-1 rounded-md border text-xs font-semibold ${
+                    TIER_BADGE_MAP[perf.tier]
+                  }`}
+                >
+                  {perf.label}
+                </span>
+              </div>
+            </div>
+
+            {perf.tier === "danger" && (
+              <div className="rounded-lg bg-red-950/45 border border-red-700/70 px-4 py-3 flex items-start gap-2.5 text-xs text-red-100">
+                <AlertTriangle className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
+                <p>
+                  <span className="font-semibold text-red-200">Danger (&lt; 5% OTP Rate):</span>{" "}
+                  Only {perf.numbersWithOtpCount} of {perf.assignedNumbersCount} assigned numbers received an OTP. Use your assigned numbers actively before requesting more so numbers are not wasted.
+                </p>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
+              <div className="lg:col-span-7 space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="rounded-lg bg-[#090D16] border border-[#1A2540] px-3.5 py-2.5">
+                    <p className="text-[11px] text-slate-400">Assigned</p>
+                    <p className="text-lg font-semibold font-mono text-blue-300 tabular-nums mt-0.5">
+                      {perf.assignedNumbersCount}
+                    </p>
+                  </div>
+                  <div className="rounded-lg bg-[#090D16] border border-[#1A2540] px-3.5 py-2.5">
+                    <p className="text-[11px] text-slate-400">Active (OTP)</p>
+                    <p className="text-lg font-semibold font-mono text-emerald-300 tabular-nums mt-0.5">
+                      {perf.numbersWithOtpCount}
+                    </p>
+                  </div>
+                  <div className="rounded-lg bg-[#090D16] border border-[#1A2540] px-3.5 py-2.5">
+                    <p className="text-[11px] text-slate-400">Unused</p>
+                    <p
+                      className={`text-lg font-semibold font-mono tabular-nums mt-0.5 ${
+                        perf.tier === "danger" ? "text-red-300" : "text-slate-200"
+                      }`}
+                    >
+                      {perf.wastedNumbersCount}
+                    </p>
+                  </div>
+                  <div className="rounded-lg bg-[#090D16] border border-[#1A2540] px-3.5 py-2.5">
+                    <p className="text-[11px] text-slate-400">Total OTPs</p>
+                    <p className="text-lg font-semibold font-mono text-violet-300 tabular-nums mt-0.5">
+                      {perf.totalOtpsReceived}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Progress bar */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>Conversion Progress</span>
+                    <span className="font-mono tabular-nums text-slate-200">
+                      {perf.numbersWithOtpCount} / {perf.assignedNumbersCount} numbers active
+                    </span>
+                  </div>
+                  <div className="h-2.5 rounded-full bg-[#090D16] border border-[#1A2540] overflow-hidden">
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${Math.min(100, Math.max(perf.conversionPct > 0 ? 3 : 0, perf.conversionPct))}%`,
+                        backgroundColor: barColor,
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {/* Step-by-step Efficiency Ladder */}
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                  {TIER_STEPS.map((step) => {
+                    const isActive = perf.tier === step.tier;
+                    return (
+                      <div
+                        key={step.tier}
+                        className={`rounded-lg border px-2 py-2 text-center transition-colors ${
+                          isActive
+                            ? step.activeClass
+                            : "bg-[#090D16]/70 border-[#1A2540] text-slate-500"
+                        }`}
+                      >
+                        <p className="text-[11px] font-semibold leading-tight">
+                          {step.label}
+                        </p>
+                        <p className="text-[10px] font-mono tabular-nums mt-0.5 opacity-85">
+                          {step.range}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 h-[190px]">
+                <ResponsiveContainer width="100%" height={190}>
+                  <BarChart
+                    data={chartRows}
+                    margin={{ top: 8, right: 8, left: -18, bottom: 0 }}
+                  >
+                    <CartesianGrid stroke="#1E2A45" strokeDasharray="3 3" vertical={false} />
+                    <XAxis
+                      dataKey="name"
+                      stroke="#94A3B8"
+                      fontSize={11}
+                      tickLine={false}
+                      axisLine={false}
+                    />
+                    <YAxis
+                      stroke="#64748B"
+                      fontSize={11}
+                      tickLine={false}
+                      axisLine={false}
+                      allowDecimals={false}
+                    />
+                    <Tooltip
+                      cursor={{ fill: "#19233D", opacity: 0.4 }}
+                      contentStyle={{
+                        backgroundColor: "#0B1120",
+                        borderColor: "#253456",
+                        borderRadius: "10px",
+                        fontSize: "12px",
+                        color: "#E2E8F0",
+                      }}
+                    />
+                    <Bar dataKey="count" name="Numbers" radius={[6, 6, 0, 0]} maxBarSize={52}>
+                      {chartRows.map((entry) => (
+                        <Cell key={entry.name} fill={entry.fill} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          </section>
+        );
+      })()}
+
       {/* Main 2-column Traffic Chart + Live Activity Feed */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         <section className="lg:col-span-8 rounded-xl bg-[#0F1629] border border-[#1E2A45] p-6 flex flex-col">
@@ -278,47 +532,148 @@ export function OverviewTab({
           </div>
         </section>
 
-        {/* Live Activity Feed */}
+        {/* Live SMS Feed (masked, zero account activity) */}
         <section className="lg:col-span-4 rounded-xl bg-[#0F1629] border border-[#1E2A45] p-6 flex flex-col">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-sm font-semibold text-white">Live Activity</h2>
+          <div className="flex items-center justify-between gap-2 mb-4">
+            {isAdmin ? (
+              <div className="inline-flex items-center gap-1 p-0.5 bg-[#090D16] border border-[#1E2A45] rounded-lg text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setPanelView("feed")}
+                  className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                    panelView === "feed" ? "bg-[#19233D] text-white" : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Live Feed
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPanelView("system")}
+                  className={`px-2.5 py-1 rounded-md font-medium cursor-pointer ${
+                    panelView === "system" ? "bg-[#19233D] text-white" : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  System
+                </button>
+              </div>
+            ) : (
+              <h2 className="text-sm font-semibold text-white">Live SMS Feed</h2>
+            )}
             <span className="inline-flex items-center gap-1.5 text-xs text-slate-400">
               <span
                 className={`h-2 w-2 rounded-full ${
-                  sseConnected ? "bg-emerald-500" : "bg-slate-500"
+                  sseConnected ? "bg-emerald-500 animate-pulse" : "bg-slate-500"
                 }`}
               />
-              <span>{sseConnected ? "Streaming" : "Reconnecting"}</span>
+              <span>{sseConnected ? "Listening" : "Reconnecting"}</span>
             </span>
           </div>
 
-          <div className="flex-1 divide-y divide-[#1A2540] max-h-[300px] overflow-y-auto pr-1">
-            {data && data.recentActivity.length > 0 ? (
-              data.recentActivity.map((item) => (
-                <div key={item.id} className="py-3 first:pt-0 last:pb-0">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <p className="text-xs font-medium text-slate-100 truncate">
-                      {item.title}
+          {(!isAdmin || panelView === "feed") ? (
+            <div className="flex-1 flex flex-col">
+              <div className="flex-1 space-y-2.5 max-h-[275px] overflow-y-auto pr-1">
+                {data?.liveFeed && data.liveFeed.length > 0 ? (
+                  data.liveFeed.map((item) => (
+                    <div
+                      key={item.id}
+                      className="rounded-lg bg-[#090D16] border border-[#1A2540] p-3 space-y-1.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">
+                            {item.rangeName}
+                          </p>
+                          <p className="text-[11px] font-mono text-blue-300 tabular-nums">
+                            {item.numberMasked}
+                          </p>
+                        </div>
+                        <span className="text-[10px] text-slate-500 font-mono tabular-nums whitespace-nowrap shrink-0">
+                          {formatRelativeTime(item.timestamp)}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400">
+                        From <span className="text-slate-200 font-medium">{item.source}</span>
+                      </p>
+                      <p className="text-[11px] text-slate-300 leading-relaxed line-clamp-2 break-words">
+                        {item.messageMasked}
+                      </p>
+                      <div className="flex items-center justify-end gap-3 pt-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => copyRange(item.rangeName)}
+                          className="inline-flex items-center gap-1 text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          {copiedRange === item.rangeName ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-400" />
+                              <span className="text-emerald-300">Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              <span>Copy</span>
+                            </>
+                          )}
+                        </button>
+                        {onRequestRange && (
+                          <button
+                            type="button"
+                            onClick={() => onRequestRange(item.rangeName)}
+                            className="inline-flex items-center gap-1 text-violet-300 hover:text-white cursor-pointer"
+                          >
+                            <Send className="h-3 w-3" />
+                            <span>Request</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div className="py-12 text-center">
+                    <p className="text-xs text-slate-500">
+                      Waiting for live OTP traffic. Masked SMS previews will appear here as messages arrive.
                     </p>
-                    <span className="text-[11px] text-slate-500 font-mono tabular-nums whitespace-nowrap shrink-0">
-                      {formatRelativeTime(item.timestamp)}
-                    </span>
                   </div>
-                  <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
-                    {item.detail}
+                )}
+              </div>
+              {onOpenLiveFeed && (
+                <button
+                  type="button"
+                  onClick={onOpenLiveFeed}
+                  className="mt-3 pt-2.5 border-t border-[#1A2540] inline-flex items-center justify-center gap-1.5 text-xs text-blue-300 hover:text-white cursor-pointer"
+                >
+                  <span>Open full Live Feed</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="flex-1 divide-y divide-[#1A2540] max-h-[300px] overflow-y-auto pr-1">
+              {data && data.recentActivity.length > 0 ? (
+                data.recentActivity.map((item) => (
+                  <div key={item.id} className="py-3 first:pt-0 last:pb-0">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <p className="text-xs font-medium text-slate-100 truncate">
+                        {item.title}
+                      </p>
+                      <span className="text-[11px] text-slate-500 font-mono tabular-nums whitespace-nowrap shrink-0">
+                        {formatRelativeTime(item.timestamp)}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                      {item.detail}
+                    </p>
+                  </div>
+                ))
+              ) : (
+                <div className="py-12 text-center">
+                  <p className="text-xs text-slate-500">
+                    No system activity recorded yet.
                   </p>
                 </div>
-              ))
-            ) : (
-              <div className="py-12 text-center">
-                <p className="text-xs text-slate-500">
-                  {isAdmin
-                    ? "No activity recorded yet. Incoming OTPs, webhooks, and API calls will stream here in real time."
-                    : "No activity recorded yet. Incoming OTPs for your assigned numbers will stream here in real time."}
-                </p>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </section>
       </div>
 

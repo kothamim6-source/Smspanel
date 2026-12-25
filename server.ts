@@ -187,6 +187,8 @@ interface IvasmsSettings {
   lastSyncStatus: string;
   lastError: string | null;
   cooldownUntil: number;
+  savedApiKey?: string;
+  savedWebhookSecret?: string;
 }
 
 interface IvasmsStatisticsSnapshot {
@@ -283,10 +285,22 @@ interface HotRangeItem {
   lastMessageAt: string | null;
 }
 
+interface LiveFeedItem {
+  id: string;
+  rangeName: string;
+  numberMasked: string;
+  source: string;
+  messageMasked: string;
+  timestamp: string;
+}
+
+const MAX_LIVE_FEED = 120;
+
 interface StoreData {
   users: StoredUser[];
   numbers: NumberRecord[];
   messages: MessageRecord[];
+  liveFeed: LiveFeedItem[];
   requestLogs: RequestLogEntry[];
   apiLogs: ApiLogEntry[];
   billingSettings: BillingSettings;
@@ -302,6 +316,8 @@ interface StoreData {
   rangePricing: RangePricingRule[];
   announcements: AnnouncementItem[];
   tickets: SupportTicket[];
+  savedTelegramBotToken?: string;
+  sessionSecret?: string;
 }
 
 interface AuthSession {
@@ -358,12 +374,7 @@ if (rawPort && !HAS_EXPLICIT_PORT) {
 }
 
 const envSessionSecret = (process.env.SESSION_SECRET || "").trim();
-const SESSION_SECRET = envSessionSecret || crypto.randomBytes(32).toString("hex");
-if (!envSessionSecret) {
-  console.warn(
-    "[config] SESSION_SECRET is not set. Using a temporary random secret (sessions will reset on server restart)."
-  );
-}
+let SESSION_SECRET = envSessionSecret || crypto.randomBytes(32).toString("hex");
 
 const DATA_DIR = path.resolve(APP_ROOT, "data");
 const STORE_PATH = path.resolve(DATA_DIR, "store.json");
@@ -378,7 +389,7 @@ const MAX_DEPOSIT_REQUESTS = 1000;
 const MAX_BILLED_MSG_IDS = 2000;
 const DEFAULT_IVASMS_BASE_URL = "https://www.ivasms.com/api/v1";
 
-// Runtime-only overrides (never written in plaintext to disk)
+// Server-side credential overrides (persisted in data/store.json with 0600 perms, never sent unmasked to browsers or backups)
 let runtimeIvasmsApiKey: string | null = null;
 let runtimeWebhookSecret: string | null = null;
 let runtimeTelegramBotToken: string | null = null;
@@ -562,6 +573,7 @@ function defaultStore(): StoreData {
       lastPurgedLogs: 0,
     },
     activity: [],
+    liveFeed: [],
     webhookLogs: [],
     dailyEarningsUsd: 0,
     ivasmsSettings: {
@@ -686,6 +698,15 @@ function loadStore(): StoreData {
       rangePricing: Array.isArray(parsed.rangePricing) ? parsed.rangePricing : [],
       announcements: Array.isArray(parsed.announcements) ? parsed.announcements : [],
       tickets: Array.isArray(parsed.tickets) ? parsed.tickets : [],
+      liveFeed: Array.isArray(parsed.liveFeed) ? parsed.liveFeed.slice(0, MAX_LIVE_FEED) : [],
+      savedTelegramBotToken:
+        typeof parsed.savedTelegramBotToken === "string" && parsed.savedTelegramBotToken.trim()
+          ? parsed.savedTelegramBotToken.trim()
+          : undefined,
+      sessionSecret:
+        typeof parsed.sessionSecret === "string" && parsed.sessionSecret.length >= 32
+          ? parsed.sessionSecret
+          : undefined,
     };
   } catch {
     return defaultStore();
@@ -694,6 +715,24 @@ function loadStore(): StoreData {
 
 let store: StoreData = loadStore();
 let saveScheduled = false;
+
+// Hydrate persisted server credentials & session secret so restarts never wipe admin keys or log users out
+if (store.ivasmsSettings.savedApiKey) {
+  runtimeIvasmsApiKey = store.ivasmsSettings.savedApiKey;
+}
+if (store.ivasmsSettings.savedWebhookSecret) {
+  runtimeWebhookSecret = store.ivasmsSettings.savedWebhookSecret;
+}
+if (store.savedTelegramBotToken) {
+  runtimeTelegramBotToken = store.savedTelegramBotToken;
+}
+if (!envSessionSecret) {
+  if (store.sessionSecret && store.sessionSecret.length >= 32) {
+    SESSION_SECRET = store.sessionSecret;
+  } else {
+    store.sessionSecret = SESSION_SECRET;
+  }
+}
 
 function persistStoreImmediate(): void {
   try {
@@ -708,7 +747,7 @@ function persistStoreImmediate(): void {
     return;
   }
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), "utf8");
+    fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmpPath, resolved);
   } catch (err) {
     console.error("[storage] Failed to persist store.json:", err);
@@ -718,6 +757,10 @@ function persistStoreImmediate(): void {
       // ignore cleanup error
     }
   }
+}
+
+if (!envSessionSecret && !fs.existsSync(STORE_PATH)) {
+  persistStoreImmediate();
 }
 
 function schedulePersist(): void {
@@ -1555,8 +1598,79 @@ function broadcastEvent(event: string, data: unknown, adminOnly = false): void {
   }
 }
 
+function maskPhoneForFeed(rawNumber: string): string {
+  const digits = normalizeDigits(rawNumber);
+  if (digits.length < 7) return digits ? `${digits.slice(0, 2)}***` : "—";
+  const prefixLen = Math.min(6, Math.max(3, digits.length - 5));
+  const suffixLen = 2;
+  return `${digits.slice(0, prefixLen)}****${digits.slice(-suffixLen)}`;
+}
+
+function maskMessageForFeed(rawMessage: string, otpCode?: string | null, rawNumber?: string): string {
+  let out = String(rawMessage || "").trim().slice(0, 260);
+  if (!out) return "Verification message received";
+  if (otpCode && otpCode.trim().length >= 3) {
+    const escaped = otpCode.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(escaped, "gi"), "X".repeat(Math.min(8, otpCode.trim().length)));
+  }
+  if (rawNumber) {
+    const digits = normalizeDigits(rawNumber);
+    if (digits.length >= 7) {
+      out = out.replace(new RegExp(digits, "g"), maskPhoneForFeed(rawNumber));
+    }
+  }
+  out = out.replace(/\b(FB|G)-(\d{4,8})\b/gi, (_m, pfx, code) => `${pfx}-${"X".repeat(code.length)}`);
+  out = out.replace(/#(\d{4,8})\b/g, (_m, code) => `#${"X".repeat(code.length)}`);
+  out = out.replace(/\b(\d{3})-(\d{3,4})\b/g, (_m, a, b) => `${"X".repeat(a.length)}-${"X".repeat(b.length)}`);
+  out = out.replace(/\b\d{4,8}\b/g, (code) => "X".repeat(code.length));
+  return out;
+}
+
+function buildLiveFeedItemFromMessage(record: MessageRecord): LiveFeedItem {
+  return {
+    id: `feed_${record.id}`,
+    rangeName: (record.range_name || "ACTIVE RANGE").trim().toUpperCase(),
+    numberMasked: maskPhoneForFeed(record.number),
+    source: (record.source || "SMS").trim().slice(0, 48),
+    messageMasked: maskMessageForFeed(record.message, record.otpCode, record.number),
+    timestamp: record.received_at || new Date().toISOString(),
+  };
+}
+
+function recordLiveFeedItem(item: LiveFeedItem): void {
+  if (!Array.isArray(store.liveFeed)) store.liveFeed = [];
+  if (store.liveFeed.some((f) => f.id === item.id)) return;
+  store.liveFeed.unshift(item);
+  if (store.liveFeed.length > MAX_LIVE_FEED) {
+    store.liveFeed = store.liveFeed.slice(0, MAX_LIVE_FEED);
+  }
+  schedulePersist();
+  // Safe to broadcast to all authenticated users: OTP codes and phone digits are masked,
+  // and no user/account/provider details are attached.
+  broadcastEvent("feed", item);
+}
+
+function getLiveFeedItems(limit = 50, search = ""): LiveFeedItem[] {
+  const sourceList =
+    Array.isArray(store.liveFeed) && store.liveFeed.length > 0
+      ? store.liveFeed
+      : store.messages.slice(0, MAX_LIVE_FEED).map(buildLiveFeedItemFromMessage);
+  const q = search.trim().toLowerCase();
+  const filtered = q
+    ? sourceList.filter(
+        (item) =>
+          item.rangeName.toLowerCase().includes(q) ||
+          item.source.toLowerCase().includes(q) ||
+          item.numberMasked.toLowerCase().includes(q)
+      )
+    : sourceList;
+  return filtered.slice(0, Math.min(MAX_LIVE_FEED, Math.max(1, limit)));
+}
+
 function broadcastMessageEvent(record: MessageRecord): void {
   notifyOtpWaiters(record);
+  // Push masked, white-labeled card into the shared Live Test Feed for all users
+  recordLiveFeedItem(buildLiveFeedItemFromMessage(record));
   const serialized = serializeMessageForDashboard(record);
   const payload = `event: message\ndata: ${JSON.stringify(serialized)}\n\n`;
   for (const [id, client] of sseClients.entries()) {
@@ -1619,6 +1733,98 @@ function recordUserApiUsage(user: StoredUser, endpoint: string, statusCode: numb
   schedulePersist();
 }
 
+type PerformanceTier = "none" | "danger" | "very_low" | "low" | "medium" | "good" | "excellent";
+
+interface UserPerformanceStats {
+  assignedNumbersCount: number;
+  numbersWithOtpCount: number;
+  wastedNumbersCount: number;
+  totalOtpsReceived: number;
+  conversionPct: number;
+  tier: PerformanceTier;
+  label: string;
+  hint: string;
+}
+
+function computeUserPerformance(u: StoredUser): UserPerformanceStats {
+  const scopedNumbers = filterNumbersForUser(u, store.numbers);
+  const assignedDigitSet = new Set<string>();
+  for (const n of scopedNumbers) {
+    const d = normalizeDigits(n.number);
+    if (d) assignedDigitSet.add(d);
+  }
+  if (u.role !== "admin" && u.allocationMode === "restricted") {
+    for (const raw of u.allowedNumbers) {
+      const d = normalizeDigits(raw);
+      if (d) assignedDigitSet.add(d);
+    }
+  }
+  const assignedNumbersCount = assignedDigitSet.size;
+  const activeOtpDigits = new Set<string>();
+  let totalOtpsReceived = 0;
+
+  for (const m of store.messages) {
+    if (!m.otpCode) continue;
+    const d = normalizeDigits(m.number);
+    if (!d) continue;
+    const belongsToUser =
+      assignedDigitSet.has(d) ||
+      (u.role === "admin" || u.allocationMode === "all");
+    if (!belongsToUser) continue;
+    totalOtpsReceived += 1;
+    if (assignedDigitSet.has(d)) activeOtpDigits.add(d);
+  }
+
+  const numbersWithOtpCount = activeOtpDigits.size;
+  const wastedNumbersCount = Math.max(0, assignedNumbersCount - numbersWithOtpCount);
+  const conversionPct =
+    assignedNumbersCount > 0
+      ? Math.min(100, Number(((numbersWithOtpCount / assignedNumbersCount) * 100).toFixed(1)))
+      : 0;
+
+  let tier: PerformanceTier = "none";
+  let label = "No Numbers";
+  let hint = "Request numbers from an active range to start tracking OTP efficiency.";
+  if (assignedNumbersCount > 0) {
+    if (conversionPct < 5) {
+      tier = "danger";
+      label = "Danger";
+      hint = "Less than 5% of your numbers received an OTP. Switch to busier ranges to avoid wasting numbers.";
+    } else if (conversionPct < 15) {
+      tier = "very_low";
+      label = "Very Low";
+      hint = "OTP rate is very low (5–14%). Focus on high-traffic ranges from Live Feed.";
+    } else if (conversionPct < 30) {
+      tier = "low";
+      label = "Low";
+      hint = "OTP rate is low (15–29%). Try sending requests only to verified active services.";
+    } else if (conversionPct < 50) {
+      tier = "medium";
+      label = "Medium";
+      hint = "Solid progress (30–49%). Keep focusing on working ranges to reduce unused numbers.";
+    } else if (conversionPct < 75) {
+      tier = "good";
+      label = "Good";
+      hint = "Good OTP efficiency (50–74%). You are using your assigned numbers effectively.";
+    } else {
+      tier = "excellent";
+      label = "High";
+      hint = "Excellent OTP rate (75%+). Very low number waste!";
+    }
+  }
+
+  return {
+    assignedNumbersCount,
+    numbersWithOtpCount,
+    wastedNumbersCount,
+    totalOtpsReceived,
+    conversionPct,
+    tier,
+    label,
+    hint,
+  };
+}
+
 function toPublicUser(u: StoredUser) {
   const cutoff24h = Date.now() - 24 * 60 * 60 * 1000;
   let last24hRequests = 0;
@@ -1656,6 +1862,7 @@ function toPublicUser(u: StoredUser) {
     isReseller: Boolean(u.isReseller),
     parentResellerId: u.parentResellerId || null,
     twoFactorEnabled: Boolean(u.twoFactorEnabled),
+    performance: computeUserPerformance(u),
   };
 }
 
@@ -1761,7 +1968,9 @@ function buildOverviewData(forUser?: StoredUser) {
           .slice(0, 25)
       : store.activity.slice(0, 25)
     ).map((a) => redactActivityForUser(a, forUser)),
+    liveFeed: getLiveFeedItems(15),
     hotRanges: buildHotRangesData(12),
+    performance: forUser ? computeUserPerformance(forUser) : undefined,
     pendingNumberRequestsCount:
       forUser?.role === "admin"
         ? store.numberRequests.filter((r) => r.status === "pending").length
@@ -3375,6 +3584,53 @@ app.get("/api/dashboard/hot-ranges", requireAuth, (_req: Request, res: Response)
   res.json({ success: true, ranges: buildHotRangesData(50) });
 });
 
+// Privacy-safe, white-labeled Live Test Feed (masked OTP codes & phone numbers, zero account info)
+app.get("/api/dashboard/live-feed", requireAuth, (req: Request, res: Response) => {
+  const limit = Number(req.query.limit) || 60;
+  const search = String(req.query.search || req.query.range || "");
+  res.json({ success: true, items: getLiveFeedItems(limit, search) });
+});
+
+// Optional admin endpoint to ingest external/official live test feed items (auto-masked server-side)
+app.post("/api/admin/live-feed/push", requireAdmin, (req: Request, res: Response) => {
+  const rawList = Array.isArray(req.body?.items)
+    ? req.body.items
+    : req.body && typeof req.body === "object"
+    ? [req.body]
+    : [];
+  const added: LiveFeedItem[] = [];
+  for (const raw of rawList.slice(0, 50)) {
+    if (!raw || typeof raw !== "object") continue;
+    const obj = raw as Record<string, unknown>;
+    const rangeName = String(obj.rangeName || obj.range_name || "ACTIVE RANGE").trim().toUpperCase().slice(0, 64);
+    const rawNumber = String(obj.number || "").trim().slice(0, 32);
+    const source = String(obj.source || obj.sender || "SMS").trim().slice(0, 48);
+    const rawMessage = String(obj.message || obj.body || "").trim().slice(0, 320);
+    if (!rawMessage && !source) continue;
+    const item: LiveFeedItem = {
+      id: `feed_ext_${crypto.randomUUID().slice(0, 12)}`,
+      rangeName,
+      numberMasked: maskPhoneForFeed(rawNumber),
+      source,
+      messageMasked: maskMessageForFeed(rawMessage, null, rawNumber),
+      timestamp:
+        typeof obj.timestamp === "string" && !Number.isNaN(Date.parse(obj.timestamp))
+          ? obj.timestamp
+          : new Date().toISOString(),
+    };
+    recordLiveFeedItem(item);
+    added.push(item);
+  }
+  if (added.length === 0) {
+    res.status(400).json({
+      success: false,
+      error: { code: "INVALID_INPUT", message: "Provide at least one feed item with message or source." },
+    });
+    return;
+  }
+  res.status(201).json({ success: true, added: added.length, items: added });
+});
+
 app.get("/api/dashboard/number-requests", requireAuth, (req: Request, res: Response) => {
   const user = req.authUser!;
   const mine = store.numberRequests.filter((r) => r.userId === user.id).slice(0, 100);
@@ -4071,6 +4327,7 @@ function buildAdminConfigResponse(req: Request) {
     apiKeyMasked: maskSecret(keyInfo.key),
     webhookSecretConfigured: whInfo.source !== "none",
     webhookSecretSource: whInfo.source,
+    webhookSecretMasked: maskSecret(whInfo.secret),
     webhookUrl: `${origin}/api/webhooks/ivasms`,
     pollingEnabled: store.ivasmsSettings.pollingEnabled,
     pollingIntervalSec: store.ivasmsSettings.pollingIntervalSec,
@@ -4104,8 +4361,10 @@ app.put("/api/admin/ivasms/config", requireAdmin, (req: Request, res: Response) 
     const trimmed = req.body.apiKey.trim();
     if (trimmed === "__CLEAR__") {
       runtimeIvasmsApiKey = null;
+      delete store.ivasmsSettings.savedApiKey;
     } else if (trimmed.length > 0) {
       runtimeIvasmsApiKey = trimmed;
+      store.ivasmsSettings.savedApiKey = trimmed;
       store.ivasmsSettings.cooldownUntil = 0;
       store.ivasmsSettings.lastError = null;
     }
@@ -4114,8 +4373,10 @@ app.put("/api/admin/ivasms/config", requireAdmin, (req: Request, res: Response) 
     const trimmed = req.body.webhookSecret.trim();
     if (trimmed === "__CLEAR__") {
       runtimeWebhookSecret = null;
+      delete store.ivasmsSettings.savedWebhookSecret;
     } else if (trimmed.length > 0) {
       runtimeWebhookSecret = trimmed;
+      store.ivasmsSettings.savedWebhookSecret = trimmed;
     }
   }
   if (typeof req.body?.pollingEnabled === "boolean") {
@@ -4687,10 +4948,12 @@ app.get("/api/admin/telegram", requireAdmin, (_req: Request, res: Response) => {
 app.put("/api/admin/telegram", requireAdmin, (req: Request, res: Response) => {
   if (req.body?.clear === true) {
     runtimeTelegramBotToken = null;
+    delete store.savedTelegramBotToken;
   } else if (typeof req.body?.token === "string") {
     const clean = req.body.token.trim();
     if (!clean) {
       runtimeTelegramBotToken = null;
+      delete store.savedTelegramBotToken;
     } else if (!/^\d{6,15}:[A-Za-z0-9_-]{25,60}$/.test(clean)) {
       res.status(400).json({
         success: false,
@@ -4699,8 +4962,10 @@ app.put("/api/admin/telegram", requireAdmin, (req: Request, res: Response) => {
       return;
     } else {
       runtimeTelegramBotToken = clean;
+      store.savedTelegramBotToken = clean;
     }
   }
+  persistStoreImmediate();
   const { token, source } = getEffectiveTelegramToken();
   res.json({
     success: true,
@@ -5320,7 +5585,11 @@ app.get("/api/admin/backup/export", requireAdmin, (req: Request, res: Response) 
           activity: store.activity,
           webhookLogs: store.webhookLogs,
           dailyEarningsUsd: store.dailyEarningsUsd,
-          ivasmsSettings: store.ivasmsSettings,
+          ivasmsSettings: {
+            ...store.ivasmsSettings,
+            savedApiKey: undefined,
+            savedWebhookSecret: undefined,
+          },
           ivasmsStatistics: store.ivasmsStatistics,
           rangePricing: store.rangePricing,
           announcements: store.announcements,
@@ -5930,11 +6199,22 @@ async function startServer(): Promise<void> {
   bindServer(PORT, !HAS_EXPLICIT_PORT);
 }
 
+process.on("SIGTERM", () => {
+  persistStoreImmediate();
+  process.exit(0);
+});
+
+process.on("SIGINT", () => {
+  persistStoreImmediate();
+  process.exit(0);
+});
+
 process.on("unhandledRejection", (reason) => {
   console.error("[runtime] Unhandled promise rejection:", reason);
 });
 
 process.on("uncaughtException", (err) => {
+  persistStoreImmediate();
   console.error("[runtime] Uncaught exception:", err);
 });
 

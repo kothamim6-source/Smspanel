@@ -31,6 +31,7 @@ import type {
   BillingSettings,
   BillingTransaction,
   DepositRequest,
+  PerformanceTier,
   PublicUser,
   RetentionOverview,
   WebhookLogEntry,
@@ -39,6 +40,16 @@ import { ApiLogsPanel } from "./ApiLogsPanel";
 import { AdminSupportPanel } from "./AdminSupportPanel";
 import { AdminBackupPanel } from "./AdminBackupPanel";
 import { AdminNumberRequestsPanel } from "./AdminNumberRequestsPanel";
+
+const PERF_BADGE_CLASS: Record<PerformanceTier, string> = {
+  none: "bg-slate-800/80 text-slate-400 border-slate-700/70",
+  danger: "bg-red-950/60 text-red-300 border-red-700/70",
+  very_low: "bg-orange-950/50 text-orange-300 border-orange-700/60",
+  low: "bg-amber-950/50 text-amber-300 border-amber-700/60",
+  medium: "bg-blue-950/50 text-blue-300 border-blue-700/60",
+  good: "bg-emerald-950/50 text-emerald-300 border-emerald-700/60",
+  excellent: "bg-violet-950/50 text-violet-300 border-violet-700/60",
+};
 
 export type AdminSubTab =
   | "requests"
@@ -130,6 +141,8 @@ export function AdminTab({
   const [baseUrlInput, setBaseUrlInput] = useState("https://www.ivasms.com/api/v1");
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [webhookSecretInput, setWebhookSecretInput] = useState("");
+  const [editingApiKey, setEditingApiKey] = useState(false);
+  const [editingWebhookSecret, setEditingWebhookSecret] = useState(false);
   const [pollingEnabled, setPollingEnabled] = useState(true);
   const [pollingIntervalSec, setPollingIntervalSec] = useState("20");
   const [savingConfig, setSavingConfig] = useState(false);
@@ -140,13 +153,14 @@ export function AdminTab({
   // Webhook logs state
   const [webhookLogs, setWebhookLogs] = useState<WebhookLogEntry[]>([]);
 
-  // Telegram Bot Token (runtime-only override)
+  // Telegram Bot Token (persisted on server)
   const [tgStatus, setTgStatus] = useState<{
     configured: boolean;
     source: "env" | "runtime" | "none";
     tokenMasked: string;
   } | null>(null);
   const [tgTokenInput, setTgTokenInput] = useState("");
+  const [editingTgToken, setEditingTgToken] = useState(false);
   const [savingTg, setSavingTg] = useState(false);
 
   // Feedback banner
@@ -611,7 +625,9 @@ export function AdminTab({
       setConfig(res.config);
       setApiKeyInput("");
       setWebhookSecretInput("");
-      setNotice({ tone: "success", text: "IVASMS settings saved on the server." });
+      setEditingApiKey(false);
+      setEditingWebhookSecret(false);
+      setNotice({ tone: "success", text: "Settings saved permanently on the server." });
       onSyncComplete();
     } catch (err) {
       setNotice({
@@ -659,11 +675,12 @@ export function AdminTab({
       });
       setTgStatus(res);
       setTgTokenInput("");
+      setEditingTgToken(false);
       setNotice({
         tone: "success",
         text: clear
-          ? "Cleared runtime Telegram bot token override."
-          : "Telegram bot token updated in server memory.",
+          ? "Cleared saved Telegram bot token."
+          : "Telegram bot token saved permanently on the server.",
       });
     } catch (err) {
       setNotice({
@@ -860,6 +877,7 @@ export function AdminTab({
                     <th className="py-3 px-4 whitespace-nowrap">Status</th>
                     <th className="py-3 px-4 text-right whitespace-nowrap">Balance</th>
                     <th className="py-3 px-4 whitespace-nowrap">Allocation</th>
+                    <th className="py-3 px-4 whitespace-nowrap">OTP Rate</th>
                     <th className="py-3 px-4 text-right whitespace-nowrap">24h OTP / Req</th>
                     <th className="py-3 px-4 text-right whitespace-nowrap">Limit</th>
                     <th className="py-3 px-4 text-right whitespace-nowrap">Actions</th>
@@ -868,13 +886,13 @@ export function AdminTab({
                 <tbody className="divide-y divide-[#18233D] text-xs">
                   {usersLoading ? (
                     <tr>
-                      <td colSpan={7} className="py-10 px-4 text-center text-slate-500">
+                      <td colSpan={8} className="py-10 px-4 text-center text-slate-500">
                         Loading users...
                       </td>
                     </tr>
                   ) : filteredUsers.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-10 px-4 text-center text-slate-500">
+                      <td colSpan={8} className="py-10 px-4 text-center text-slate-500">
                         No users match your search.
                       </td>
                     </tr>
@@ -913,6 +931,29 @@ export function AdminTab({
                               <Globe2 className="h-3.5 w-3.5" />
                               {u.allowedRanges.length} ranges · {u.allowedNumbers.length} nums
                             </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {u.performance ? (
+                            <div className="space-y-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono font-semibold text-white tabular-nums">
+                                  {u.performance.conversionPct}%
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                                    PERF_BADGE_CLASS[u.performance.tier]
+                                  }`}
+                                >
+                                  {u.performance.label}
+                                </span>
+                              </div>
+                              <p className="text-[10px] text-slate-500 font-mono tabular-nums">
+                                {u.performance.numbersWithOtpCount}/{u.performance.assignedNumbersCount} nums · {u.performance.totalOtpsReceived} OTP
+                              </p>
+                            </div>
+                          ) : (
+                            <span className="text-slate-500">—</span>
                           )}
                         </td>
                         <td className="py-3 px-4 text-right font-mono text-slate-200 tabular-nums whitespace-nowrap">
@@ -1458,20 +1499,60 @@ export function AdminTab({
                 <label className="text-xs font-medium text-slate-300">
                   Bearer API Key
                 </label>
-                <span className="text-[11px] text-slate-500">
-                  {config?.apiKeyConfigured
-                    ? `Active (${config.apiKeySource}): ${config.apiKeyMasked}`
-                    : "Not configured"}
-                </span>
+                {config?.apiKeyConfigured ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300">
+                    <CheckCircle2 className="h-3 w-3" />
+                    Saved ({config.apiKeySource})
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-slate-500">Not configured</span>
+                )}
               </div>
-              <input
-                type="password"
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="Enter new key to replace current key"
-                autoComplete="off"
-                className="w-full rounded-lg bg-[#090D16] border border-[#1E2A45] px-3.5 py-2.5 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
-              />
+              {config?.apiKeyConfigured && !editingApiKey ? (
+                <div className="flex items-center gap-2">
+                  <div className="flex-1 rounded-lg bg-[#090D16] border border-emerald-800/50 px-3.5 py-2.5 text-xs font-mono text-emerald-200 truncate">
+                    {config.apiKeyMasked || "••••••••••••••••"}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setApiKeyInput("");
+                      setEditingApiKey(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg bg-[#19233D] border border-[#2B3B63] hover:bg-[#223052] text-xs font-medium text-slate-200 cursor-pointer shrink-0"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    <span>Edit</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    value={apiKeyInput}
+                    onChange={(e) => setApiKeyInput(e.target.value)}
+                    placeholder={
+                      config?.apiKeyConfigured
+                        ? "Enter new API key to replace saved key"
+                        : "Paste your Bearer API key"
+                    }
+                    autoComplete="off"
+                    className="flex-1 rounded-lg bg-[#090D16] border border-[#1E2A45] px-3.5 py-2.5 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                  />
+                  {config?.apiKeyConfigured && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setApiKeyInput("");
+                        setEditingApiKey(false);
+                      }}
+                      className="px-3 py-2.5 rounded-lg border border-[#1E2A45] text-xs text-slate-400 hover:text-white cursor-pointer shrink-0"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div>
@@ -1479,20 +1560,60 @@ export function AdminTab({
                 <label className="text-xs font-medium text-slate-300">
                   Webhook Signing Secret
                 </label>
-                <span className="text-[11px] text-slate-500">
-                  {config?.webhookSecretConfigured
-                    ? `Configured (${config.webhookSecretSource})`
-                    : "Not configured"}
-                </span>
+                {config?.webhookSecretConfigured ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300">
+                    <CheckCircle2 className="h-3 w-3" />
+                    Saved ({config.webhookSecretSource})
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-slate-500">Not configured</span>
+                )}
               </div>
-              <input
-                type="password"
-                value={webhookSecretInput}
-                onChange={(e) => setWebhookSecretInput(e.target.value)}
-                placeholder="Enter HMAC-SHA256 webhook secret"
-                autoComplete="off"
-                className="w-full rounded-lg bg-[#090D16] border border-[#1E2A45] px-3.5 py-2.5 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
-              />
+              {config?.webhookSecretConfigured && !editingWebhookSecret ? (
+                <div className="flex items-center gap-2">
+                  <div className="flex-1 rounded-lg bg-[#090D16] border border-emerald-800/50 px-3.5 py-2.5 text-xs font-mono text-emerald-200 truncate">
+                    {config.webhookSecretMasked || "••••••••••••••••"}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWebhookSecretInput("");
+                      setEditingWebhookSecret(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg bg-[#19233D] border border-[#2B3B63] hover:bg-[#223052] text-xs font-medium text-slate-200 cursor-pointer shrink-0"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    <span>Edit</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    value={webhookSecretInput}
+                    onChange={(e) => setWebhookSecretInput(e.target.value)}
+                    placeholder={
+                      config?.webhookSecretConfigured
+                        ? "Enter new secret to replace saved secret"
+                        : "Enter HMAC-SHA256 webhook secret"
+                    }
+                    autoComplete="off"
+                    className="flex-1 rounded-lg bg-[#090D16] border border-[#1E2A45] px-3.5 py-2.5 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                  />
+                  {config?.webhookSecretConfigured && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWebhookSecretInput("");
+                        setEditingWebhookSecret(false);
+                      }}
+                      className="px-3 py-2.5 rounded-lg border border-[#1E2A45] text-xs text-slate-400 hover:text-white cursor-pointer shrink-0"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[#1E2A45]">
@@ -1618,45 +1739,81 @@ export function AdminTab({
             </section>
 
             <section className="rounded-xl bg-[#0F1629] border border-[#1E2A45] p-6 space-y-3">
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Bell className="h-4 w-4 text-blue-400" />
-                <span>Telegram Alert Bot Token</span>
-              </div>
-              <p className="text-xs text-slate-400">
-                Status:{" "}
-                <span className={tgStatus?.configured ? "text-emerald-300" : "text-slate-500"}>
-                  {tgStatus?.configured
-                    ? `Configured (${tgStatus.source}${tgStatus.tokenMasked ? ` · ${tgStatus.tokenMasked}` : ""})`
-                    : "Not set"}
-                </span>
-              </p>
-              <input
-                type="password"
-                value={tgTokenInput}
-                onChange={(e) => setTgTokenInput(e.target.value)}
-                placeholder="Stored in server memory only (or use TELEGRAM_BOT_TOKEN env)"
-                className="w-full rounded-lg bg-[#090D16] border border-[#1E2A45] px-3 py-2 text-xs font-mono text-white placeholder-slate-500"
-              />
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={savingTg || !tgTokenInput.trim()}
-                  onClick={() => handleSaveTelegramToken(false)}
-                  className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
-                >
-                  Save Token
-                </button>
-                {tgStatus?.source === "runtime" && (
-                  <button
-                    type="button"
-                    disabled={savingTg}
-                    onClick={() => handleSaveTelegramToken(true)}
-                    className="px-3 py-2 rounded-lg border border-[#1E2A45] text-xs text-slate-300 hover:text-white cursor-pointer"
-                  >
-                    Clear Override
-                  </button>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                  <Bell className="h-4 w-4 text-blue-400" />
+                  <span>Telegram Alert Bot Token</span>
+                </div>
+                {tgStatus?.configured ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300">
+                    <CheckCircle2 className="h-3 w-3" />
+                    Saved ({tgStatus.source})
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-slate-500">Not set</span>
                 )}
               </div>
+
+              {tgStatus?.configured && !editingTgToken ? (
+                <div className="flex items-center gap-2">
+                  <div className="flex-1 rounded-lg bg-[#090D16] border border-emerald-800/50 px-3 py-2 text-xs font-mono text-emerald-200 truncate">
+                    {tgStatus.tokenMasked || "••••••••••••••••"}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTgTokenInput("");
+                      setEditingTgToken(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#19233D] border border-[#2B3B63] hover:bg-[#223052] text-xs font-medium text-slate-200 cursor-pointer shrink-0"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    <span>Edit</span>
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <input
+                    type="password"
+                    value={tgTokenInput}
+                    onChange={(e) => setTgTokenInput(e.target.value)}
+                    placeholder="Saved securely on server (or use TELEGRAM_BOT_TOKEN env)"
+                    className="w-full rounded-lg bg-[#090D16] border border-[#1E2A45] px-3 py-2 text-xs font-mono text-white placeholder-slate-500"
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={savingTg || !tgTokenInput.trim()}
+                      onClick={() => handleSaveTelegramToken(false)}
+                      className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-xs font-medium text-white cursor-pointer"
+                    >
+                      Save Token
+                    </button>
+                    {tgStatus?.configured && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTgTokenInput("");
+                          setEditingTgToken(false);
+                        }}
+                        className="px-3 py-2 rounded-lg border border-[#1E2A45] text-xs text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                    {tgStatus?.source === "runtime" && (
+                      <button
+                        type="button"
+                        disabled={savingTg}
+                        onClick={() => handleSaveTelegramToken(true)}
+                        className="px-3 py-2 rounded-lg border border-red-900/50 text-xs text-red-300 hover:text-red-200 cursor-pointer"
+                      >
+                        Remove Saved
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </section>
           </div>
         </div>

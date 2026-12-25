@@ -15,10 +15,12 @@ import {
   Network,
   LifeBuoy,
   Send,
+  Radio,
 } from "lucide-react";
 import { apiRequest, setSessionToken, getSessionToken } from "./api";
 import type {
   ActivityEvent,
+  LiveFeedItem,
   MessageRecord,
   OverviewResponse,
   PublicUser,
@@ -26,6 +28,7 @@ import type {
 } from "./types";
 import { AuthView } from "./components/AuthView";
 import { OverviewTab } from "./components/OverviewTab";
+import { LiveFeedTab } from "./components/LiveFeedTab";
 import { MessagesTab } from "./components/MessagesTab";
 import { NumbersTab } from "./components/NumbersTab";
 import { NumberRequestsTab } from "./components/NumberRequestsTab";
@@ -45,6 +48,7 @@ const ReportsTab = lazy(() => import("./components/ReportsTab"));
 
 type ActiveTab =
   | "overview"
+  | "feed"
   | "requests"
   | "messages"
   | "numbers"
@@ -67,6 +71,7 @@ export default function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [liveMessages, setLiveMessages] = useState<MessageRecord[]>([]);
+  const [liveFeed, setLiveFeed] = useState<LiveFeedItem[]>([]);
   const [numberFilter, setNumberFilter] = useState("");
   const [requestedRange, setRequestedRange] = useState("");
   const [sseConnected, setSseConnected] = useState(false);
@@ -154,6 +159,27 @@ export default function App() {
             // ignore malformed event
           }
         });
+        source.addEventListener("feed", (evt) => {
+          try {
+            const feedItem = JSON.parse((evt as MessageEvent).data) as LiveFeedItem;
+            setLiveFeed((prev) =>
+              prev.some((i) => i.id === feedItem.id)
+                ? prev
+                : [feedItem, ...prev].slice(0, 80)
+            );
+            setOverview((prev) => {
+              if (!prev) return prev;
+              const existing = prev.liveFeed || [];
+              if (existing.some((i) => i.id === feedItem.id)) return prev;
+              return {
+                ...prev,
+                liveFeed: [feedItem, ...existing].slice(0, 15),
+              };
+            });
+          } catch {
+            // ignore malformed event
+          }
+        });
         source.addEventListener("overview", (evt) => {
           try {
             const updated = JSON.parse((evt as MessageEvent).data) as OverviewResponse;
@@ -192,6 +218,7 @@ export default function App() {
     setFreshApiKey(null);
     setOverview(null);
     setLiveMessages([]);
+    setLiveFeed([]);
     setActiveTab("overview");
     apiRequest<SetupStatus>("/api/auth/setup-status")
       .then((res) => setSetupStatus(res))
@@ -255,6 +282,7 @@ export default function App() {
     badge?: number;
   }[] = [
     { id: "overview", label: "Live Traffic", icon: Activity },
+    { id: "feed", label: "Live Feed", icon: Radio },
     {
       id: "requests",
       label: "Request Numbers",
@@ -444,6 +472,15 @@ export default function App() {
               onRefresh={loadOverview}
               onGoToAdminApi={handleGoToAdminApi}
               onFilterNumber={handleViewNumberMessages}
+              onRequestRange={handleRequestRange}
+              onOpenLiveFeed={() => setActiveTab("feed")}
+            />
+          )}
+
+          {activeTab === "feed" && (
+            <LiveFeedTab
+              liveFeed={liveFeed}
+              sseConnected={sseConnected}
               onRequestRange={handleRequestRange}
             />
           )}

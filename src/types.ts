@@ -31,6 +31,28 @@ export interface PublicUser {
   isReseller: boolean;
   parentResellerId: string | null;
   twoFactorEnabled: boolean;
+  // OTP efficiency stats
+  performance?: UserPerformanceStats;
+}
+
+export type PerformanceTier =
+  | "none"
+  | "danger"
+  | "very_low"
+  | "low"
+  | "medium"
+  | "good"
+  | "excellent";
+
+export interface UserPerformanceStats {
+  assignedNumbersCount: number;
+  numbersWithOtpCount: number;
+  wastedNumbersCount: number;
+  totalOtpsReceived: number;
+  conversionPct: number;
+  tier: PerformanceTier;
+  label: string;
+  hint: string;
 }
 
 export interface NumberRecord {
@@ -100,6 +122,15 @@ export interface ActivityEvent {
   timestamp: string;
 }
 
+export interface LiveFeedItem {
+  id: string;
+  rangeName: string;
+  numberMasked: string;
+  source: string;
+  messageMasked: string;
+  timestamp: string;
+}
+
 export interface TrafficBucket {
   label: string;
   messages: number;
@@ -134,7 +165,9 @@ export interface OverviewResponse {
   topSources: { source: string; count: number }[];
   topNumbers: { number: string; range_name: string; count: number }[];
   recentActivity: ActivityEvent[];
+  liveFeed?: LiveFeedItem[];
   hotRanges?: HotRangeItem[];
+  performance?: UserPerformanceStats;
   pendingNumberRequestsCount?: number;
   announcements?: AnnouncementItem[];
   access?: {
@@ -166,6 +199,7 @@ export interface AdminIvasmsConfig {
   apiKeyMasked: string;
   webhookSecretConfigured: boolean;
   webhookSecretSource: "env" | "runtime" | "none";
+  webhookSecretMasked?: string;
   webhookUrl: string;
   pollingEnabled: boolean;
   pollingIntervalSec: number;
